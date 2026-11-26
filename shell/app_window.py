@@ -22,7 +22,7 @@ from shell.navigation import NavigationTabs
 
 LOGGER = get_logger(__name__)
 
-
+# oakdkoasdskadm
 class AppWindow(QMainWindow):
     def __init__(self, title: str, modules: Sequence[object], settings: Settings) -> None:
         super().__init__()
