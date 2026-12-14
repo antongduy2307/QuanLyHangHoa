@@ -223,6 +223,33 @@ class CustomerService:
                 self.remove_reference_balance_effect(customer_id, "DEBT_PAYMENT", ref_id)
             return ref_ids
 
+    def total_source_debt_payments(
+        self,
+        customer_id: int,
+        source_ref_type: str,
+        source_ref_id: int,
+        *,
+        legacy_note: str | None = None,
+    ) -> Decimal:
+        """Amount received through debt payments linked to a source (positive = received).
+
+        Sums every row of each linked payment reference, so edited payments
+        (rollback + replacement rows) count at their latest amount.
+        """
+        normalized_source_ref_type = self._require_text(source_ref_type, "source_ref_type")
+        self._repository.session.flush()
+        ref_ids = self._repository.list_debt_payment_ref_ids_by_source(
+            customer_id,
+            normalized_source_ref_type,
+            int(source_ref_id),
+            legacy_note=legacy_note,
+        )
+        total = Decimal("0")
+        for ref_id in ref_ids:
+            for ledger in self._repository.list_ledgers_by_ref(customer_id, "DEBT_PAYMENT", ref_id):
+                total -= ledger.amount_delta
+        return total
+
     def sync_reference_transaction_datetime(
         self,
         customer_id: int,
@@ -355,19 +382,25 @@ class CustomerService:
             customer = self._repository.get_customer(original_ledger.customer_id)
             effective_payment_datetime = payment_datetime or original_ledger.effective_transaction_datetime
 
-            rollback_amount = original_ledger.amount_delta * Decimal("-1")
-            self._append_balance_ledger(
-                customer,
-                amount_delta=rollback_amount,
-                ref_type="DEBT_PAYMENT",
-                ref_id=original_ledger.ref_id,
-                event_type="DEBT_PAYMENT_EDIT_ROLLBACK",
-                note=f"Rollback debt payment {original_ledger.ref_id}",
-                transaction_datetime=effective_payment_datetime,
-                source_ref_type=original_ledger.source_ref_type,
-                source_ref_id=original_ledger.source_ref_id,
-                display_order=original_ledger.display_order,
-            )
+            # Reverse the net of the whole payment reference, not just the selected row: after
+            # earlier edits the reference holds rollback + replacement rows, and data damaged by
+            # the old startup migration may have lost a replacement row. Either way the edit must
+            # leave the reference at exactly -new_amount.
+            reference_ledgers = self._repository.list_ledgers_by_ref(customer.id, "DEBT_PAYMENT", original_ledger.ref_id)
+            rollback_amount = sum((ledger.amount_delta for ledger in reference_ledgers), start=Decimal("0")) * Decimal("-1")
+            if rollback_amount != Decimal("0"):
+                self._append_balance_ledger(
+                    customer,
+                    amount_delta=rollback_amount,
+                    ref_type="DEBT_PAYMENT",
+                    ref_id=original_ledger.ref_id,
+                    event_type="DEBT_PAYMENT_EDIT_ROLLBACK",
+                    note=f"Rollback debt payment {original_ledger.ref_id}",
+                    transaction_datetime=effective_payment_datetime,
+                    source_ref_type=original_ledger.source_ref_type,
+                    source_ref_id=original_ledger.source_ref_id,
+                    display_order=original_ledger.display_order,
+                )
             replacement = self._append_balance_ledger(
                 customer,
                 amount_delta=normalized_amount * Decimal("-1"),

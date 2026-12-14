@@ -28,8 +28,9 @@ class Invoice(Base):
     `customer_id` stays nullable for walk-in sales.
     `customer_snapshot_name` must always be stored so the invoice can still render the original name
     even if the customer row changes later or no customer row existed at all.
-    `paid_amount` stores the actual amount received at invoice time and may exceed `total_amount`
-    when the excess is applied against older debt.
+    `paid_amount` stores the amount received through this invoice and may exceed `total_amount`
+    when the excess is applied against older debt. It mirrors the invoice-linked DEBT_PAYMENT ledger
+    rows: editing/deleting that payment from history re-syncs it (SalesService.sync_paid_amount_from_payments).
     Invoice debt updates, rollback/reapply behavior, and header-total orchestration belong to service code.
     """
 

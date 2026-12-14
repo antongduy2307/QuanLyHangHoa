@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from datetime import datetime
 from decimal import Decimal
+from pathlib import Path
+import tempfile
 import unittest
 
 from sqlalchemy import create_engine, text
@@ -10,7 +12,11 @@ from sqlalchemy.orm import sessionmaker
 from core.db import Base
 from core.enums import InvoiceStatus, UnitMode, UnitType
 from core.exceptions import NotFoundError
-from core.migrations import migrate_customer_invoice_payments_to_debt_payment_v1
+from core.migrations import (
+    MIGRATION_INVOICE_PAYMENT_ONCE_NAME,
+    migrate_customer_invoice_payments_to_debt_payment_v1,
+    run_customer_invoice_payment_migration_once,
+)
 from modules.customer.models import Customer
 from modules.customer.repository import CustomerRepository
 from modules.customer.service import CustomerService
@@ -227,6 +233,237 @@ class CustomerInvoicePaymentMigrationTestCase(unittest.TestCase):
         self.assertEqual(self._decimal(generated[0]["amount_delta"]), Decimal("-3000"))
         self.assertEqual(self._customer_balance(customer_id), Decimal("2000"))
 
+    def test_mixed_sale_return_invoice_keeps_net_charge(self) -> None:
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="4000")
+        self._set_return_amount(invoice_id, "1000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="4000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880101, amount_delta="-4000")
+        self._recompute_for_test(customer_id)
+
+        result = migrate_customer_invoice_payments_to_debt_payment_v1(self.engine)
+
+        self.assertEqual(result.invoice_charges_updated, 0)
+        self.assertEqual(self._decimal(self._charges(invoice_id)[0]["amount_delta"]), Decimal("4000"))
+        self.assertEqual(self._customer_balance(customer_id), Decimal("0"))
+
+    def test_mixed_invoice_charge_overwritten_with_sale_total_is_repaired_to_net(self) -> None:
+        # Data left by the old every-startup migration: charge = SALE total, ignoring RETURN lines.
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="3262500", paid_amount="3038300")
+        self._set_return_amount(invoice_id, "224200")
+        self._insert_charge(customer_id, invoice_id, amount_delta="3262500", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880102, amount_delta="-3038300")
+        self._recompute_for_test(customer_id)
+        self.assertEqual(self._customer_balance(customer_id), Decimal("224200"))
+
+        result = migrate_customer_invoice_payments_to_debt_payment_v1(self.engine)
+
+        self.assertEqual(result.invoice_charges_updated, 1)
+        self.assertEqual(self._decimal(self._charges(invoice_id)[0]["amount_delta"]), Decimal("3038300"))
+        self.assertEqual(self._customer_balance(customer_id), Decimal("0"))
+
+    def test_net_zero_invoice_has_no_charge_row(self) -> None:
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="1000", paid_amount="500")
+        self._set_return_amount(invoice_id, "1000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="1000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880103, amount_delta="-500")
+
+        result = migrate_customer_invoice_payments_to_debt_payment_v1(self.engine)
+
+        self.assertEqual(result.invoice_charges_removed, 1)
+        self.assertEqual(self._charges(invoice_id), [])
+        self.assertEqual(self._customer_balance(customer_id), Decimal("-500"))
+
+    def test_edited_invoice_payment_is_left_untouched(self) -> None:
+        # CustomerService.update_debt_payment writes rollback + replacement under the same ref.
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="3000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880104, amount_delta="-3000")
+        self._insert_generated_payment(
+            customer_id, invoice_id, ref_id=880104, amount_delta="3000", event_type="DEBT_PAYMENT_EDIT_ROLLBACK"
+        )
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880104, amount_delta="-4000")
+        self._recompute_for_test(customer_id)
+
+        result = migrate_customer_invoice_payments_to_debt_payment_v1(self.engine)
+
+        self.assertEqual(result.edited_payment_invoices_skipped, 1)
+        self.assertEqual(result.duplicate_generated_payments_removed, 0)
+        self.assertEqual(result.generated_payments_updated, 0)
+        payment_rows = self._payment_rows(invoice_id)
+        self.assertEqual(
+            [(row["event_type"], self._decimal(row["amount_delta"])) for row in payment_rows],
+            [
+                ("DEBT_PAYMENT", Decimal("-3000")),
+                ("DEBT_PAYMENT_EDIT_ROLLBACK", Decimal("3000")),
+                ("DEBT_PAYMENT", Decimal("-4000")),
+            ],
+        )
+        self.assertEqual(self._customer_balance(customer_id), Decimal("1000"))
+        self.assertEqual(result.damaged_payment_invoice_codes, [])
+
+    def test_run_once_syncs_stale_paid_amount_of_edited_payment(self) -> None:
+        # Payment edited to 4000 before paid_amount followed edits: invoice still says 3000.
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="3000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880107, amount_delta="-3000")
+        self._insert_generated_payment(
+            customer_id, invoice_id, ref_id=880107, amount_delta="3000", event_type="DEBT_PAYMENT_EDIT_ROLLBACK"
+        )
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880107, amount_delta="-4000")
+        self._recompute_for_test(customer_id)
+
+        result = run_customer_invoice_payment_migration_once(self.engine)
+
+        self.assertEqual(result.edited_paid_amounts_synced, 1)
+        self.assertEqual(self._paid_amount(invoice_id), Decimal("4000"))
+        self.assertEqual(len(self._payment_rows(invoice_id)), 3)
+        self.assertEqual(self._customer_balance(customer_id), Decimal("1000"))
+
+    def test_run_once_reports_edited_payment_whose_replacement_was_deleted(self) -> None:
+        # State left by the old every-startup migration: replacement row deleted, rollback kept.
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="3000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880108, amount_delta="-3000")
+        self._insert_generated_payment(
+            customer_id, invoice_id, ref_id=880108, amount_delta="3000", event_type="DEBT_PAYMENT_EDIT_ROLLBACK"
+        )
+        self._recompute_for_test(customer_id)
+
+        result = run_customer_invoice_payment_migration_once(self.engine)
+
+        self.assertEqual(result.damaged_payment_invoice_codes, ["HD20260401-001"])
+        # Ledger untouched; paid_amount follows the ledger so invoice edits cannot restore 3000.
+        self.assertEqual(len(self._payment_rows(invoice_id)), 2)
+        self.assertEqual(self._customer_balance(customer_id), Decimal("5000"))
+        self.assertEqual(result.edited_paid_amounts_synced, 1)
+        self.assertEqual(self._paid_amount(invoice_id), Decimal("0"))
+        self.assertIn("HD20260401-001", self._migration_marker_note() or "")
+
+    def test_invoice_edit_after_run_once_keeps_manually_compensated_damaged_payment(self) -> None:
+        customer = self._create_customer_model()
+        product = self._create_product_with_price()
+        invoice = self._create_legacy_invoice_model(
+            customer.id,
+            product.id,
+            total_amount=Decimal("5000"),
+            paid_amount=Decimal("3000"),
+        )
+        self._insert_charge(customer.id, invoice.id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer.id, invoice.id, ref_id=880110, amount_delta="-3000")
+        self._insert_generated_payment(
+            customer.id, invoice.id, ref_id=880110, amount_delta="3000", event_type="DEBT_PAYMENT_EDIT_ROLLBACK"
+        )
+        self._recompute_for_test(customer.id)
+        run_customer_invoice_payment_migration_once(self.engine)
+        # Shop compensated the lost 4000 payment by hand.
+        self.customer_service.update_customer(customer.id, customer_name="Khach quen", target_balance=Decimal("1000"))
+
+        self.sales_service.update_invoice(
+            invoice.id,
+            items=[{"product_id": product.id, "unit_type": UnitType.BAO, "quantity": Decimal("1"), "line_total": Decimal("5000")}],
+            note="sua ghi chu",
+        )
+
+        self.assertEqual(self._customer_balance(customer.id), Decimal("1000"))
+
+    def test_editing_damaged_payment_sets_reference_to_new_amount(self) -> None:
+        # Manual repair path for damaged data: edit the visible payment row to the true amount.
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="3000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880109, amount_delta="-3000")
+        self._insert_generated_payment(
+            customer_id, invoice_id, ref_id=880109, amount_delta="3000", event_type="DEBT_PAYMENT_EDIT_ROLLBACK"
+        )
+        self._recompute_for_test(customer_id)
+        visible_payment_id = int(self._payment_rows(invoice_id)[0]["id"])
+
+        self.customer_service.update_debt_payment(visible_payment_id, Decimal("4000"))
+        self.customer_repository.session.commit()
+
+        net = sum((self._decimal(row["amount_delta"]) for row in self._payment_rows(invoice_id)), start=Decimal("0"))
+        self.assertEqual(net, Decimal("-4000"))
+        self.assertEqual(self._customer_balance(customer_id), Decimal("1000"))
+
+    def test_run_once_on_readonly_database_is_skipped_without_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="invoice-payment-migration-ro-") as tmp:
+            db_path = Path(tmp) / "app.db"
+            writable = create_engine(f"sqlite+pysqlite:///{db_path.as_posix()}")
+            Base.metadata.create_all(writable)
+            writable.dispose()
+            readonly = create_engine(f"sqlite+pysqlite:///file:{db_path.as_posix()}?mode=ro&uri=true")
+            try:
+                result = run_customer_invoice_payment_migration_once(readonly)
+            finally:
+                readonly.dispose()
+
+        self.assertFalse(result.skipped_already_applied)
+        self.assertTrue(any("readonly" in warning.lower() for warning in result.warnings))
+
+    def test_run_once_skips_after_first_run(self) -> None:
+        customer_id = self._insert_customer()
+        invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="4000")
+        self._set_return_amount(invoice_id, "1000")
+        self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+        self._insert_generated_payment(customer_id, invoice_id, ref_id=880105, amount_delta="-4000")
+
+        first = run_customer_invoice_payment_migration_once(self.engine)
+        self.assertFalse(first.skipped_already_applied)
+        self.assertEqual(first.invoice_charges_updated, 1)
+        self.assertTrue(self._migration_marker_exists())
+
+        # Anything written after the first run must never be rewritten by a later startup.
+        with self.engine.begin() as connection:
+            connection.execute(
+                text("UPDATE customer_balance_ledgers SET amount_delta = 4500 WHERE event_type = 'INVOICE_CHARGE'")
+            )
+        second = run_customer_invoice_payment_migration_once(self.engine)
+
+        self.assertTrue(second.skipped_already_applied)
+        self.assertEqual(second.changed_rows, 0)
+        self.assertEqual(self._decimal(self._charges(invoice_id)[0]["amount_delta"]), Decimal("4500"))
+
+    def test_run_once_on_empty_database_sets_marker(self) -> None:
+        result = run_customer_invoice_payment_migration_once(self.engine)
+
+        self.assertFalse(result.skipped_already_applied)
+        self.assertEqual(result.invoices_scanned, 0)
+        self.assertTrue(self._migration_marker_exists())
+        self.assertTrue(run_customer_invoice_payment_migration_once(self.engine).skipped_already_applied)
+
+    def test_run_once_creates_backup_only_on_first_run(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="invoice-payment-migration-") as tmp:
+            root = Path(tmp)
+            db_path = root / "app.db"
+            backup_dir = root / "backups"
+            file_engine = create_engine(f"sqlite+pysqlite:///{db_path.as_posix()}")
+            try:
+                Base.metadata.create_all(file_engine)
+                self.engine, original_engine = file_engine, self.engine
+                try:
+                    customer_id = self._insert_customer()
+                    invoice_id = self._insert_invoice(customer_id=customer_id, total_amount="5000", paid_amount="5000")
+                    self._insert_charge(customer_id, invoice_id, amount_delta="5000", display_order=10)
+                    self._insert_generated_payment(customer_id, invoice_id, ref_id=880106, amount_delta="-5000")
+
+                    first = run_customer_invoice_payment_migration_once(file_engine, db_path=db_path, backup_dir=backup_dir)
+                    second = run_customer_invoice_payment_migration_once(file_engine, db_path=db_path, backup_dir=backup_dir)
+                finally:
+                    self.engine = original_engine
+            finally:
+                file_engine.dispose()
+
+            self.assertIsNotNone(first.backup_path)
+            self.assertTrue(second.skipped_already_applied)
+            self.assertIsNone(second.backup_path)
+            self.assertEqual(len(list(backup_dir.glob("*.db"))), 1)
+
     def _insert_customer(self, name: str = "Khach quen") -> int:
         with self.engine.begin() as connection:
             result = connection.execute(
@@ -337,6 +574,7 @@ class CustomerInvoicePaymentMigrationTestCase(unittest.TestCase):
         ref_id: int,
         amount_delta: str,
         note: str = "Auto payment from invoice HD20260401-001",
+        event_type: str = "DEBT_PAYMENT",
     ) -> None:
         with self.engine.begin() as connection:
             connection.execute(
@@ -344,17 +582,82 @@ class CustomerInvoicePaymentMigrationTestCase(unittest.TestCase):
                     "INSERT INTO customer_balance_ledgers "
                     "(customer_id, event_type, ref_type, ref_id, source_ref_type, source_ref_id, display_order, "
                     "amount_delta, balance_after, transaction_datetime, note) "
-                    "VALUES (:customer_id, 'DEBT_PAYMENT', 'DEBT_PAYMENT', :ref_id, 'INVOICE', :invoice_id, "
+                    "VALUES (:customer_id, :event_type, 'DEBT_PAYMENT', :ref_id, 'INVOICE', :invoice_id, "
                     "20, :amount_delta, 0, :transaction_datetime, :note)"
                 ),
                 {
                     "customer_id": customer_id,
+                    "event_type": event_type,
                     "invoice_id": invoice_id,
                     "ref_id": ref_id,
                     "amount_delta": amount_delta,
                     "transaction_datetime": datetime(2026, 4, 1, 9, 0, 0),
                     "note": note,
                 },
+            )
+
+    def _set_return_amount(self, invoice_id: int, return_amount: str) -> None:
+        with self.engine.begin() as connection:
+            connection.execute(
+                text("UPDATE invoices SET return_amount = :return_amount WHERE id = :invoice_id"),
+                {"return_amount": return_amount, "invoice_id": invoice_id},
+            )
+
+    def _charges(self, invoice_id: int) -> list[dict[str, object]]:
+        with self.engine.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT id, amount_delta FROM customer_balance_ledgers "
+                        "WHERE ref_type = 'INVOICE' AND ref_id = :invoice_id AND event_type = 'INVOICE_CHARGE' "
+                        "ORDER BY id ASC"
+                    ),
+                    {"invoice_id": invoice_id},
+                )
+                .mappings()
+                .all()
+            ]
+
+    def _payment_rows(self, invoice_id: int) -> list[dict[str, object]]:
+        with self.engine.connect() as connection:
+            return [
+                dict(row)
+                for row in connection.execute(
+                    text(
+                        "SELECT id, event_type, amount_delta FROM customer_balance_ledgers "
+                        "WHERE ref_type = 'DEBT_PAYMENT' AND source_ref_type = 'INVOICE' AND source_ref_id = :invoice_id "
+                        "ORDER BY id ASC"
+                    ),
+                    {"invoice_id": invoice_id},
+                )
+                .mappings()
+                .all()
+            ]
+
+    def _paid_amount(self, invoice_id: int) -> Decimal:
+        with self.engine.connect() as connection:
+            value = connection.execute(
+                text("SELECT paid_amount FROM invoices WHERE id = :invoice_id"),
+                {"invoice_id": invoice_id},
+            ).scalar_one()
+        return self._decimal(value)
+
+    def _migration_marker_note(self) -> str | None:
+        with self.engine.connect() as connection:
+            return connection.execute(
+                text("SELECT note FROM app_migrations WHERE name = :name"),
+                {"name": MIGRATION_INVOICE_PAYMENT_ONCE_NAME},
+            ).scalar_one_or_none()
+
+    def _migration_marker_exists(self) -> bool:
+        with self.engine.connect() as connection:
+            return (
+                connection.execute(
+                    text("SELECT 1 FROM app_migrations WHERE name = :name"),
+                    {"name": MIGRATION_INVOICE_PAYMENT_ONCE_NAME},
+                ).scalar_one_or_none()
+                is not None
             )
 
     def _recompute_for_test(self, customer_id: int) -> None:

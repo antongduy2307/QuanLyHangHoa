@@ -17,6 +17,7 @@ from modules.returns.models import ReturnInvoice
 from modules.returns.repository import ReturnsRepository
 from modules.sales.models import Invoice
 from modules.sales.repository import SalesRepository
+from modules.sales.service import SalesService
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,10 +175,19 @@ class CustomerController:
         note: str | None = None,
         payment_datetime: datetime | None = None,
     ) -> CustomerBalanceLedger:
-        service = CustomerService(CustomerRepository(self._session_factory))
-        ledger = service.update_debt_payment(ledger_id, amount, note=note, payment_datetime=payment_datetime)
-        service._repository.session.close()
-        return ledger
+        session = self._session_factory()
+        try:
+            repository = CustomerRepository(self._session_factory)
+            repository.use_session(session)
+            service = CustomerService(repository)
+            with session.begin():
+                source_invoice_id = self._payment_source_invoice_id(repository.get_ledger(ledger_id))
+                ledger = service.update_debt_payment(ledger_id, amount, note=note, payment_datetime=payment_datetime)
+                if source_invoice_id is not None:
+                    self._build_sales_service(session, service).sync_paid_amount_from_payments(source_invoice_id)
+            return ledger
+        finally:
+            session.close()
 
     def list_debt_payments(self) -> Sequence[CustomerBalanceLedger]:
         repository = CustomerRepository(self._session_factory)
@@ -204,9 +214,30 @@ class CustomerController:
         return ledger
 
     def delete_debt_payment(self, ledger_id: int) -> None:
-        service = CustomerService(CustomerRepository(self._session_factory))
-        service.delete_debt_payment(ledger_id)
-        service._repository.session.close()
+        session = self._session_factory()
+        try:
+            repository = CustomerRepository(self._session_factory)
+            repository.use_session(session)
+            service = CustomerService(repository)
+            with session.begin():
+                source_invoice_id = self._payment_source_invoice_id(repository.get_ledger(ledger_id))
+                service.delete_debt_payment(ledger_id)
+                if source_invoice_id is not None:
+                    self._build_sales_service(session, service).sync_paid_amount_from_payments(source_invoice_id)
+        finally:
+            session.close()
+
+    @staticmethod
+    def _payment_source_invoice_id(ledger: CustomerBalanceLedger) -> int | None:
+        """Invoice that generated this debt payment, if any (its paid_amount must follow edits)."""
+        if ledger.source_ref_type == "INVOICE" and ledger.source_ref_id is not None:
+            return int(ledger.source_ref_id)
+        return None
+
+    def _build_sales_service(self, session: Session, customer_service: CustomerService) -> SalesService:
+        sales_repository = SalesRepository(self._session_factory)
+        sales_repository.use_session(session)
+        return SalesService(sales_repository, customer_service=customer_service)
 
     def get_customer_with_recent_history(self, customer_id: int, limit: int = 3) -> CustomerDetailData:
         customer_repository = CustomerRepository(self._session_factory)

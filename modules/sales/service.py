@@ -8,6 +8,7 @@ from decimal import Decimal, ROUND_HALF_UP
 
 from core.enums import InvoiceLineType, InvoiceStatus, PaymentMethod, UnitType
 from core.exceptions import ValidationError
+from core.logging import get_logger
 from modules.customer.repository import CustomerRepository
 from modules.customer.service import CustomerService
 from modules.inventory.repository import InventoryRepository
@@ -16,6 +17,9 @@ from modules.sales.dto import InvoiceDTO
 from modules.sales.mappers import to_dto
 from modules.sales.models import Invoice, InvoiceItem
 from modules.sales.repository import SalesRepository
+
+
+LOGGER = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +132,38 @@ class SalesService:
                     sync_source_debt_payments=True,
                     legacy_source_note=f"Overpayment from invoice {invoice.invoice_code}",
                 )
+            session.flush()
+            return invoice
+
+    def sync_paid_amount_from_payments(self, invoice_id: int) -> Invoice | None:
+        """Set `invoice.paid_amount` from the invoice-linked debt payment ledger rows.
+
+        Invoice-generated payments can be edited or deleted from the history screens.
+        Without this sync, `paid_amount` keeps the old value and the next invoice edit
+        (rollback + re-apply) silently restores it. Returns None if the invoice is gone.
+        """
+        session = self._repository.session
+        self._bind_shared_session(session)
+        transaction_context = session.begin_nested() if session.in_transaction() else session.begin()
+
+        with transaction_context:
+            invoice = session.get(Invoice, invoice_id)
+            if invoice is None or invoice.customer_id is None:
+                return invoice
+            received = self._customer_service.total_source_debt_payments(
+                invoice.customer_id,
+                "INVOICE",
+                invoice.id,
+                legacy_note=f"Overpayment from invoice {invoice.invoice_code}",
+            )
+            if received < Decimal("0"):
+                LOGGER.warning(
+                    "Invoice payment ledger nets to a charge, paid_amount clamped to 0 | invoice_id=%s | invoice_code=%s | received=%s",
+                    invoice.id,
+                    invoice.invoice_code,
+                    received,
+                )
+            invoice.paid_amount = max(received, Decimal("0"))
             session.flush()
             return invoice
 

@@ -6,7 +6,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from core.config import get_settings
-from core.migrations import migrate_customer_invoice_payments_to_debt_payment_v1
+from core.migrations import run_customer_invoice_payment_migration_once
 from core.utils import ensure_directories
 
 
@@ -203,7 +203,9 @@ def init_db() -> None:
     _ensure_customer_balance_ledger_ordering_columns()
     _ensure_invoice_mixed_sale_return_columns()
     _ensure_order_item_done_columns()
-    migrate_customer_invoice_payments_to_debt_payment_v1(
+    # Must run at most once per database: re-running it rewrites ledger rows that later
+    # features (mixed sale/return invoices, edited invoice payments) produce legitimately.
+    run_customer_invoice_payment_migration_once(
         ENGINE,
         db_path=settings.db_path,
         backup_dir=settings.backup_dir,
