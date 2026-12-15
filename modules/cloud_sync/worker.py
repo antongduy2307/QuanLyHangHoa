@@ -176,6 +176,11 @@ class CloudSyncRunner(QObject):
 
     @pyqtSlot(str, object, object)
     def _handle_task_result(self, kind: str, value: object, error: object) -> None:
+        # The worker thread emits this result as its last act, but it may still be
+        # alive for a moment while this slot runs on the UI thread. Mark the task done
+        # here, before telling listeners, so a request made in response (pick a
+        # snapshot, then download it) is not refused as "still busy".
+        self._task_thread = None
         if self._closing:
             return
         if kind == "list":

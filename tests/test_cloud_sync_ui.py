@@ -311,6 +311,28 @@ class CloudSyncRunnerTestCase(_QtTestCase):
         self.assertEqual(results, [])
         self.assertFalse(runner.request_sync())
 
+    def test_a_request_made_from_the_result_slot_is_not_refused_as_busy(self) -> None:
+        # The worker thread can still be alive for a moment after it emits its
+        # result. Picking a snapshot from the listed result and downloading it right
+        # away must not be refused because of that.
+        service = _BlockingService()
+        runner = CloudSyncRunner(service)  # type: ignore[arg-type]
+        lingering = threading.Event()
+        still_alive = threading.Thread(target=lingering.wait, daemon=True)
+        still_alive.start()
+        runner._task_thread = still_alive
+        accepted: list[bool] = []
+        runner.snapshots_listed.connect(
+            lambda _value, _error: accepted.append(runner.request_snapshot_download(3, self.root))
+        )
+
+        try:
+            runner._handle_task_result("list", ["snapshot"], None)
+        finally:
+            lingering.set()
+
+        self.assertEqual(accepted, [True])
+
     def test_list_and_download_run_in_background_and_report_errors(self) -> None:
         service = _BlockingService()
         service.list_result = ["snapshot"]
