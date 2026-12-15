@@ -7,6 +7,11 @@ hiddenimports = sorted(
     set(
         collect_submodules("modules")
         + collect_submodules("shell")
+        # psycopg loads its C implementation (psycopg_binary) dynamically, so name it.
+        # psycopg_binary cannot be imported on its own, so collect_submodules() fails on it;
+        # its libpq/libssl DLLs (psycopg_binary.libs) are picked up by the binary analysis.
+        + collect_submodules("psycopg")
+        + ["psycopg_binary", "psycopg_binary.pq", "psycopg_binary._psycopg"]
         + [
             "modules.inventory",
             "modules.sales",
