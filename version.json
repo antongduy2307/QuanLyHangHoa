@@ -1,10 +1,10 @@
 {
-  "version": "0.8.9",
-  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.9/QuanLyHangHoa-Setup-v0.8.9.exe",
+  "version": "0.8.10",
+  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.10/QuanLyHangHoa-Setup-v0.8.10.exe",
   "notes": [
-    "Đơn đặt hàng: tick từng dòng hàng đã làm xong (cột Xong trong chi tiết đơn).",
-    "Dòng đã tick vẫn hiện trong đơn, nền xanh; tổng số lượng cần làm tự trừ dòng đã tick.",
-    "Danh sách đơn hiện tiến độ, ví dụ 'Đang mở · xong 2/5'."
+    "Sửa lỗi công nợ khách bị cộng sai sau mỗi lần mở lại app (hóa đơn có hàng trả, khoản trả nợ đã sửa).",
+    "Lần mở đầu tiên sau cập nhật tự sửa lại công nợ bị cộng sai, có sao lưu dữ liệu trước khi sửa.",
+    "Sửa hoặc xóa khoản trả tiền của hóa đơn trong Lịch sử sẽ cập nhật luôn tiền khách trả trên hóa đơn."
   ],
-  "min_required_version": "0.8.0"
+  "min_required_version": "0.8.10"
 }
