@@ -4,11 +4,14 @@ from collections.abc import Sequence
 import os
 
 from PyQt6.QtCore import QCoreApplication, QTimer, Qt
+from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import QApplication, QMainWindow, QMessageBox, QProgressDialog
 
 from core.config import Settings
 from core.logging import get_logger
 from modules.attendance.product_sync_service import AttendanceProductSyncService, ProductCutWorkItem
+from modules.cloud_sync.service import CloudSyncService
+from modules.cloud_sync.worker import CloudSyncRunner
 from modules.diagnostics.service import DiagnosticsService
 from modules.settings.backup_service import UserBackupService
 from modules.settings.service import get_ui_scale_preset
@@ -21,6 +24,8 @@ from shell.navigation import NavigationTabs
 
 
 LOGGER = get_logger(__name__)
+CLOUD_SYNC_INTERVAL_MS = 15 * 60 * 1000
+CLOUD_SYNC_CLOSE_WAIT_SECONDS = 10.0
 
 # oakdkoasdskadm
 class AppWindow(QMainWindow):
@@ -49,6 +54,8 @@ class AppWindow(QMainWindow):
         self._update_service.check_finished.connect(self._handle_update_check_result)
         self._update_service.download_finished.connect(self._handle_update_download_result)
         self._update_service.download_progress.connect(self._handle_update_download_progress)
+        self._cloud_sync_runner = CloudSyncRunner(CloudSyncService(settings), parent=self)
+        self._cloud_sync_close_done = False
 
         initial_ui_scale_preset = get_ui_scale_preset()
 
@@ -81,6 +88,8 @@ class AppWindow(QMainWindow):
                     page.attendance_config_changed.connect(self._refresh_attendance_page)
                 if hasattr(page, "set_update_status"):
                     page.set_update_status("Sẵn sàng kiểm tra cập nhật.")
+                if hasattr(page, "attach_cloud_sync"):
+                    page.attach_cloud_sync(self._cloud_sync_runner)
             tabs.add_page(module_spec.label, page)
             self._apply_ui_scale_to_page(page, initial_ui_scale_preset)
             if hasattr(page, "ui_scale_changed"):
@@ -100,6 +109,14 @@ class AppWindow(QMainWindow):
         self._startup_update_timer.setSingleShot(True)
         self._startup_update_timer.timeout.connect(self._run_startup_update_check)
         self._startup_update_timer.start(settings.update_startup_delay_ms)
+
+        self._cloud_sync_timer = QTimer(self)
+        self._cloud_sync_timer.timeout.connect(self._run_periodic_cloud_sync)
+        self._cloud_sync_timer.start(CLOUD_SYNC_INTERVAL_MS)
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._run_cloud_sync_before_exit()
+        super().closeEvent(event)
 
     def navigate_to_history_transaction(self, transaction_kind: str, transaction_id: int) -> None:
         if self._history_page is None:
@@ -256,6 +273,25 @@ class AppWindow(QMainWindow):
         if hasattr(page, "apply_ui_scale_preset"):
             page.apply_ui_scale_preset(preset)
         apply_large_ui(page, preset)
+
+    def _run_periodic_cloud_sync(self) -> None:
+        self._cloud_sync_runner.request_sync()
+
+    def _run_cloud_sync_before_exit(self) -> None:
+        """Push the final state once, waiting at most CLOUD_SYNC_CLOSE_WAIT_SECONDS."""
+        if self._cloud_sync_close_done:
+            return
+        self._cloud_sync_close_done = True
+        self._cloud_sync_timer.stop()
+        try:
+            if not self._cloud_sync_runner.is_running():
+                # force: data entered since the last periodic sync must reach the backup.
+                self._cloud_sync_runner.request_sync(force=True)
+            self.hide()
+            if not self._cloud_sync_runner.wait(CLOUD_SYNC_CLOSE_WAIT_SECONDS):
+                LOGGER.warning("Cloud sync still running after %ss; closing anyway", CLOUD_SYNC_CLOSE_WAIT_SECONDS)
+        except Exception as exc:
+            LOGGER.warning("Cloud sync on close failed | error=%s", type(exc).__name__)
 
     def _run_manual_update_check(self) -> None:
         self._start_update_check("manual")

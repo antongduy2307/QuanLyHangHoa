@@ -1,17 +1,22 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import Any
+import os
+from typing import TYPE_CHECKING, Any
 
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QTableWidget,
@@ -24,6 +29,9 @@ from PyQt6.QtWidgets import (
 from core.version import APP_VERSION
 from modules.settings.service import SettingsService, UI_SCALE_OPTIONS, get_ui_scale_label
 from shared.widgets.ui_scale import apply_large_ui
+
+if TYPE_CHECKING:
+    from modules.cloud_sync.service import SyncResult
 
 
 ISSUE_TYPE_LABELS = {
@@ -191,6 +199,177 @@ class AttendanceInventoryDiagnosticsPanel(QGroupBox):
         return str(getattr(issue_type, "value", issue_type))
 
 
+class CloudSyncPanel(QGroupBox):
+    """Settings for pushing DB snapshots to the shop's Postgres. Inactive until ``attach``."""
+
+    def __init__(self) -> None:
+        super().__init__("Đồng bộ lên mạng")
+        self._runner: Any | None = None
+
+        self.connection_input = QLineEdit()
+        self.connection_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self.connection_input.setPlaceholderText("postgresql://...")
+        self.enabled_checkbox = QCheckBox("Bật đồng bộ")
+        self.save_button = QPushButton("Lưu")
+        self.sync_now_button = QPushButton("Đồng bộ ngay")
+        self.download_button = QPushButton("Tải bản sao lưu về…")
+        self.status_label = QLabel("Chưa sẵn sàng.")
+        self.status_label.setWordWrap(True)
+        restore_hint = QLabel(
+            "Bản tải về chỉ để cất giữ, ứng dụng không tự khôi phục đè dữ liệu đang dùng. "
+            "Muốn khôi phục: tắt ứng dụng, giải nén file zip rồi chép app.db và attendance.db "
+            "đè vào thư mục dữ liệu."
+        )
+        restore_hint.setWordWrap(True)
+
+        form = QFormLayout()
+        form.addRow("Chuỗi kết nối", self.connection_input)
+        form.addRow("", self.enabled_checkbox)
+
+        actions = QHBoxLayout()
+        actions.addWidget(self.save_button)
+        actions.addWidget(self.sync_now_button)
+        actions.addWidget(self.download_button)
+        actions.addStretch(1)
+
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addLayout(actions)
+        layout.addWidget(self.status_label)
+        layout.addWidget(restore_hint)
+
+        self.save_button.clicked.connect(self._handle_save_clicked)
+        self.sync_now_button.clicked.connect(self._handle_sync_now_clicked)
+        self.download_button.clicked.connect(self._handle_download_clicked)
+        self._set_controls_enabled(False)
+
+    def attach(self, runner: Any) -> None:
+        self._runner = runner
+        runner.sync_started.connect(self._handle_sync_started)
+        runner.sync_finished.connect(self._handle_sync_finished)
+        config = runner.service.get_config()
+        self.enabled_checkbox.setChecked(config.enabled)
+        self._show_config(config)
+        self._set_controls_enabled(True)
+        if runner.is_running():
+            self._handle_sync_started()
+
+    def _set_controls_enabled(self, enabled: bool) -> None:
+        for widget in (
+            self.connection_input,
+            self.enabled_checkbox,
+            self.save_button,
+            self.sync_now_button,
+            self.download_button,
+        ):
+            widget.setEnabled(enabled)
+
+    def _show_config(self, config: Any, note: str | None = None) -> None:
+        # Imported lazily like MessageBox below: core.logging imports this package at startup.
+        from modules.cloud_sync.service import describe_status
+
+        # Never echo the stored connection string back into the UI.
+        self.connection_input.clear()
+        self.connection_input.setPlaceholderText(
+            "Đã lưu chuỗi kết nối (để trống nếu không đổi)" if config.connection_string else "postgresql://..."
+        )
+        status = describe_status(config)
+        self.status_label.setText(f"{status}\n{note}" if note else status)
+
+    def _handle_save_clicked(self) -> None:
+        from shared.widgets.message_box import MessageBox
+
+        if self._runner is None:
+            return
+        try:
+            config = self._runner.service.save_settings(
+                enabled=self.enabled_checkbox.isChecked(),
+                connection_string=self.connection_input.text(),
+            )
+        except ValueError as exc:
+            MessageBox.warning(self, "Đồng bộ lên mạng", str(exc))
+            return
+        except OSError as exc:
+            MessageBox.error(self, "Đồng bộ lên mạng", f"Không lưu được cài đặt đồng bộ: {exc}")
+            return
+        self._show_config(config, "Đã lưu cài đặt đồng bộ.")
+
+    def _handle_sync_now_clicked(self) -> None:
+        if self._runner is None:
+            return
+        if not self._runner.request_sync(force=True):
+            self.status_label.setText("Đang đồng bộ…")
+
+    def _handle_sync_started(self) -> None:
+        self.sync_now_button.setEnabled(False)
+        self.status_label.setText("Đang đồng bộ…")
+
+    def _handle_sync_finished(self, result: SyncResult) -> None:
+        if self._runner is None:
+            return
+        self.sync_now_button.setEnabled(True)
+        note = result.message if result.status == "skipped" else None
+        self._show_config(self._runner.service.get_config(), note)
+
+    def _handle_download_clicked(self) -> None:
+        from modules.cloud_sync.uploader import CloudSyncError
+        from shared.widgets.message_box import MessageBox
+
+        if self._runner is None:
+            return
+        service = self._runner.service
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            snapshots = service.list_snapshots(20)
+        except CloudSyncError as exc:
+            snapshots = None
+            error_message = str(exc)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if snapshots is None:
+            MessageBox.warning(self, "Tải bản sao lưu", error_message)
+            return
+        if not snapshots:
+            MessageBox.info(self, "Tải bản sao lưu", "Chưa có bản sao lưu nào trên máy chủ.")
+            return
+
+        labels = [
+            f"#{item.id} · {item.created_at.astimezone():%d/%m/%Y %H:%M} · "
+            f"{item.size_bytes / 1_048_576:.1f} MB · bản {item.app_version}"
+            for item in snapshots
+        ]
+        chosen_label, accepted = QInputDialog.getItem(
+            self, "Tải bản sao lưu về", "Chọn bản sao lưu (mới nhất ở trên):", labels, 0, False
+        )
+        if not accepted or chosen_label not in labels:
+            return
+        chosen = snapshots[labels.index(chosen_label)]
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            output_path = service.download_snapshot(chosen.id, service.backup_dir)
+        except (CloudSyncError, OSError) as exc:
+            output_path = None
+            error_message = str(exc)
+        finally:
+            QApplication.restoreOverrideCursor()
+        if output_path is None:
+            MessageBox.warning(self, "Tải bản sao lưu", error_message)
+            return
+        MessageBox.info(
+            self,
+            "Tải bản sao lưu",
+            f"Đã tải về:\n{output_path}\n\n"
+            "Để khôi phục: tắt ứng dụng, giải nén file zip, rồi chép app.db và attendance.db "
+            f"đè vào thư mục dữ liệu:\n{service.data_dir}",
+        )
+        if hasattr(os, "startfile"):
+            try:
+                os.startfile(output_path.parent)  # type: ignore[attr-defined]
+            except OSError:
+                pass
+
+
 class GeneralSettingsTab(QWidget):
     ui_scale_changed = pyqtSignal(str)
     check_updates_requested = pyqtSignal()
@@ -214,6 +393,7 @@ class GeneralSettingsTab(QWidget):
         self._export_diagnostics_button = QPushButton("Xuất chẩn đoán")
         self._export_diagnostics_button.clicked.connect(self.export_diagnostics_requested.emit)
         self.attendance_inventory_diagnostics_panel = AttendanceInventoryDiagnosticsPanel(diagnostic_service)
+        self.cloud_sync_panel = CloudSyncPanel()
 
         self._scale_combo = QComboBox()
         for key, label, _factor in UI_SCALE_OPTIONS:
@@ -238,6 +418,7 @@ class GeneralSettingsTab(QWidget):
         layout.addRow("Cập nhật", self._check_updates_button)
         layout.addRow("Trạng thái cập nhật", self._update_status_label)
         layout.addRow("Sao lưu", self._backup_button)
+        layout.addRow(self.cloud_sync_panel)
         layout.addRow("Chẩn đoán", diagnostics_actions)
         layout.addRow(self.attendance_inventory_diagnostics_panel)
 
@@ -311,6 +492,9 @@ class SettingsPage(QWidget):
 
     def set_backup_busy(self, busy: bool) -> None:
         self.general_tab.set_backup_busy(busy)
+
+    def attach_cloud_sync(self, runner: Any) -> None:
+        self.general_tab.cloud_sync_panel.attach(runner)
 
     def apply_ui_scale_preset(self, preset: str) -> None:
         self.general_tab.apply_ui_scale_preset(preset)
