@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import base64
 import ctypes
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import json
 import os
 from pathlib import Path
@@ -21,11 +21,15 @@ _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 @dataclass(frozen=True, slots=True)
 class CloudSyncConfig:
     enabled: bool = False
-    connection_string: str | None = None
+    # Plaintext only in memory; repr=False keeps it out of logs and tracebacks.
+    connection_string: str | None = field(default=None, repr=False)
     last_uploaded_sha256: str | None = None
     last_success_at: str | None = None
     last_attempt_at: str | None = None
     last_error: str | None = None
+    # The stored DPAPI blob. Kept even when it cannot be decrypted (another Windows
+    # user, a copied profile) so saving other settings never destroys it.
+    connection_string_protected: str | None = field(default=None, repr=False)
 
 
 def get_config_path(settings: Settings) -> Path:
@@ -46,8 +50,8 @@ def load_config(path: Path) -> CloudSyncConfig:
         return CloudSyncConfig()
 
     connection_string: str | None = None
-    protected = data.get("connection_string_protected")
-    if isinstance(protected, str) and protected:
+    protected = _optional_str(data.get("connection_string_protected"))
+    if protected:
         try:
             connection_string = unprotect_text(protected)
         except (OSError, ValueError):
@@ -60,13 +64,15 @@ def load_config(path: Path) -> CloudSyncConfig:
         last_success_at=_optional_str(data.get("last_success_at")),
         last_attempt_at=_optional_str(data.get("last_attempt_at")),
         last_error=_optional_str(data.get("last_error")),
+        connection_string_protected=protected,
     )
 
 
 def save_config(path: Path, config: CloudSyncConfig) -> None:
     data = asdict(config)
     connection_string = data.pop("connection_string")
-    data["connection_string_protected"] = protect_text(connection_string) if connection_string else None
+    if connection_string:
+        data["connection_string_protected"] = protect_text(connection_string)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(f"{path.name}.tmp")
     temp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")

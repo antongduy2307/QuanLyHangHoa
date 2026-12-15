@@ -7,8 +7,10 @@ import logging
 from pathlib import Path
 import sqlite3
 import tempfile
+import threading
 import unittest
-from zipfile import ZipFile
+from unittest.mock import patch
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from core.config import Settings
 from modules.cloud_sync.config import (
@@ -84,7 +86,7 @@ class SnapshotTestCase(_TempDirTestCase):
         self.sources = (("app.db", self.app_db), ("attendance.db", self.attendance_db))
 
     def test_zip_contains_both_databases_and_manifest(self) -> None:
-        snapshot = create_snapshot(self.sources, work_dir=self.root / "work", app_version="9.9.9")
+        snapshot = create_snapshot(self.sources, app_version="9.9.9")
 
         with ZipFile(io.BytesIO(snapshot.zip_bytes)) as archive:
             self.assertEqual(set(archive.namelist()), {"app.db", "attendance.db", MANIFEST_NAME})
@@ -107,19 +109,19 @@ class SnapshotTestCase(_TempDirTestCase):
             connection.close()
 
     def test_hash_is_stable_when_data_unchanged_and_changes_after_write(self) -> None:
-        first = create_snapshot(self.sources, work_dir=self.root / "work", now=datetime(2026, 12, 15, 8, 0, tzinfo=VN_TZ))
-        second = create_snapshot(self.sources, work_dir=self.root / "work", now=datetime(2026, 12, 15, 9, 0, tzinfo=VN_TZ))
+        first = create_snapshot(self.sources, now=datetime(2026, 12, 15, 8, 0, tzinfo=VN_TZ))
+        second = create_snapshot(self.sources, now=datetime(2026, 12, 15, 9, 0, tzinfo=VN_TZ))
         self.assertEqual(first.content_sha256, second.content_sha256)
 
         _write_sqlite(self.app_db, rows=1)
-        third = create_snapshot(self.sources, work_dir=self.root / "work")
+        third = create_snapshot(self.sources)
         self.assertNotEqual(first.content_sha256, third.content_sha256)
 
     def test_snapshot_is_consistent_while_another_connection_holds_the_database(self) -> None:
         writer = sqlite3.connect(self.app_db)
         try:
             writer.execute("INSERT INTO items (name) VALUES ('uncommitted')")
-            snapshot = create_snapshot(self.sources, work_dir=self.root / "work")
+            snapshot = create_snapshot(self.sources)
         finally:
             writer.rollback()
             writer.close()
@@ -132,9 +134,30 @@ class SnapshotTestCase(_TempDirTestCase):
         finally:
             connection.close()
 
+    def test_copies_from_read_only_source_into_memory_only(self) -> None:
+        real_connect = sqlite3.connect
+        targets: list[tuple[str, bool]] = []
+
+        def recording_connect(database, *args, **kwargs):
+            targets.append((str(database), bool(kwargs.get("uri"))))
+            return real_connect(database, *args, **kwargs)
+
+        before = sorted(path.name for path in self.root.iterdir())
+        with patch("modules.cloud_sync.snapshot.sqlite3.connect", side_effect=recording_connect):
+            snapshot = create_snapshot(self.sources)
+
+        self.assertEqual(len(snapshot.files), 2)
+        for database, uri in targets:
+            if database != ":memory:":
+                self.assertTrue(uri)
+                self.assertTrue(database.startswith("file:///"))
+                self.assertTrue(database.endswith("?mode=ro"))
+        self.assertEqual([database for database, _uri in targets].count(":memory:"), 2)
+        self.assertEqual(sorted(path.name for path in self.root.iterdir()), before)
+
     def test_missing_attendance_db_is_listed_not_fatal(self) -> None:
         self.attendance_db.unlink()
-        snapshot = create_snapshot(self.sources, work_dir=self.root / "work")
+        snapshot = create_snapshot(self.sources)
         self.assertEqual(snapshot.missing_files, ("attendance.db",))
         with ZipFile(io.BytesIO(snapshot.zip_bytes)) as archive:
             self.assertEqual(set(archive.namelist()), {"app.db", MANIFEST_NAME})
@@ -164,6 +187,24 @@ class ConfigTestCase(_TempDirTestCase):
         loaded = load_config(path)
         self.assertTrue(loaded.enabled)
         self.assertIsNone(loaded.connection_string)
+
+    def test_repr_never_shows_connection_string(self) -> None:
+        config = CloudSyncConfig(enabled=True, connection_string=CONNECTION_STRING, connection_string_protected="blob")
+        self.assertNotIn(SECRET, repr(config))
+        self.assertNotIn("blob", repr(config))
+
+    def test_undecryptable_blob_survives_saving_other_settings(self) -> None:
+        settings = _make_settings(self.root)
+        path = get_config_path(settings)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"enabled": True, "connection_string_protected": "bm90LWRwYXBp"}), encoding="utf-8")
+
+        CloudSyncService(settings).save_settings(enabled=False, connection_string="")
+
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertFalse(saved["enabled"])
+        self.assertEqual(saved["connection_string_protected"], "bm90LWRwYXBp")
+        self.assertIn("Không đọc được chuỗi kết nối", describe_status(load_config(path)))
 
     def test_config_path_sits_next_to_database(self) -> None:
         settings = _make_settings(self.root)
@@ -300,7 +341,9 @@ class _FakeCursor:
     def execute(self, sql: str, params: object = None) -> None:
         server = self.server
         server.statements.append((sql, params))
-        if sql.startswith("SELECT to_regclass"):
+        if sql.startswith("SET LOCAL statement_timeout"):
+            self._result = []
+        elif sql.startswith("SELECT to_regclass"):
             self._result = [(params[0] if server.table_exists else None,)]
         elif sql.startswith("CREATE"):
             if server.ddl_error is not None:
@@ -343,7 +386,7 @@ class UploaderTestCase(_TempDirTestCase):
         super().setUp()
         app_db = self.root / "app.db"
         _write_sqlite(app_db)
-        self.snapshot = create_snapshot((("app.db", app_db),), work_dir=self.root / "work", app_version="0.8.11")
+        self.snapshot = create_snapshot((("app.db", app_db),), app_version="0.8.11")
 
     def test_existing_table_insert_then_retention_in_one_transaction_without_ddl(self) -> None:
         server = _FakeServer(table_exists=True)
@@ -354,12 +397,13 @@ class UploaderTestCase(_TempDirTestCase):
         result = uploader.upload(self.snapshot)
 
         sql_kinds = [sql.split(" ")[0] for sql, _params in server.statements]
-        self.assertEqual(sql_kinds, ["SELECT", "INSERT", "SELECT", "DELETE"])
+        self.assertEqual(sql_kinds, ["SET", "SELECT", "INSERT", "SELECT", "DELETE"])
+        self.assertEqual(server.statements[0][0], "SET LOCAL statement_timeout = '60s'")
         self.assertFalse(any(sql.startswith("CREATE") for sql, _params in server.statements))
-        insert_sql, insert_params = server.statements[1]
+        insert_sql, insert_params = server.statements[2]
         self.assertIn("INSERT INTO desktop_sync.snapshots", insert_sql)
         self.assertEqual(insert_params, ("0.8.11", self.snapshot.content_sha256, self.snapshot.size_bytes, self.snapshot.zip_bytes))
-        self.assertEqual(server.statements[3][1], ([1],))
+        self.assertEqual(server.statements[4][1], ([1],))
         self.assertEqual(server.commits, 1)
         self.assertIsInstance(result, UploadResult)
         self.assertEqual(result.deleted_count, 1)
@@ -381,7 +425,7 @@ class UploaderTestCase(_TempDirTestCase):
             "content bytea NOT NULL",
         ):
             self.assertIn(column, ddl[1])
-        self.assertEqual(server.statements[0][1], ("cloud_sync_tmp.snapshots",))
+        self.assertEqual(server.statements[1][1], ("cloud_sync_tmp.snapshots",))
 
     def test_missing_table_without_create_privilege_gives_clear_message(self) -> None:
         server = _FakeServer(table_exists=False, ddl_error=_PrivilegeError("permission denied for database shop"))
@@ -393,16 +437,32 @@ class UploaderTestCase(_TempDirTestCase):
         self.assertEqual(server.rollbacks, 1)
         self.assertEqual(server.rows, [])
 
-    def test_ssl_required_by_default_and_url_sslmode_respected(self) -> None:
-        server = _FakeServer()
+    def test_connect_options_fill_in_only_what_the_url_omits(self) -> None:
+        base = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10}
         plain_url = "postgresql://u:p@db.example.com/shop"
-        SnapshotUploader(plain_url, connect=server.connect).list_snapshots()
-        SnapshotUploader(f"{plain_url}?sslmode=verify-full", connect=server.connect).list_snapshots()
+        cases = [
+            (plain_url, {**base, "sslmode": "require", "channel_binding": "require"}),
+            (f"{plain_url}?sslmode=verify-full", {**base, "channel_binding": "require"}),
+            (f"{plain_url}?sslmode=require&channel_binding=disable", base),
+            (f"{plain_url}?sslmode=disable", base),
+        ]
+        for url, expected in cases:
+            with self.subTest(url=url):
+                server = _FakeServer()
+                SnapshotUploader(url, connect=server.connect).list_snapshots()
+                self.assertEqual(server.connect_calls[0][1], expected)
 
-        first_kwargs = server.connect_calls[0][1]
-        second_kwargs = server.connect_calls[1][1]
-        self.assertEqual(first_kwargs, {"connect_timeout": 10, "sslmode": "require"})
-        self.assertEqual(second_kwargs, {"connect_timeout": 10})
+    def test_every_transaction_starts_with_statement_timeout(self) -> None:
+        server = _FakeServer()
+        uploader = SnapshotUploader(CONNECTION_STRING, connect=server.connect)
+        result = uploader.upload(self.snapshot)
+        statements_per_call = [len(server.statements)]
+        uploader.list_snapshots()
+        statements_per_call.append(len(server.statements))
+        uploader.download(result.snapshot_id)
+        starts = [0, *statements_per_call]
+        for index in starts:
+            self.assertEqual(server.statements[index][0], "SET LOCAL statement_timeout = '60s'")
 
     def test_list_and_download(self) -> None:
         server = _FakeServer()
@@ -505,6 +565,70 @@ class ServiceTestCase(_TempDirTestCase):
         result = self.service.sync(force=True)
         self.assertEqual((result.status, result.reason), ("skipped", "unchanged"))
         self.assertEqual(len(self.uploader.uploads), 1)
+
+    def test_manual_sync_uploads_even_when_unchanged(self) -> None:
+        self._enable()
+        self.service.sync()
+
+        result = self.service.sync(force=True, allow_unchanged=True)
+        self.assertEqual(result.status, "uploaded")
+        self.assertEqual(len(self.uploader.uploads), 2)
+
+    def test_late_result_of_an_older_run_does_not_overwrite_newer_status(self) -> None:
+        self._enable()
+        release_first = threading.Event()
+        first_uploading = threading.Event()
+        uploader = self.uploader
+        original_upload = uploader.upload
+        calls = {"count": 0}
+
+        def upload(snapshot):
+            calls["count"] += 1
+            if calls["count"] == 1:
+                first_uploading.set()
+                release_first.wait(5)
+            return original_upload(snapshot)
+
+        uploader.upload = upload  # type: ignore[method-assign]
+        first_result: list[object] = []
+        old_run = threading.Thread(target=lambda: first_result.append(self.service.sync(force=True)))
+        old_run.start()
+        self.assertTrue(first_uploading.wait(5))
+
+        _write_sqlite(self.app_db, rows=1)
+        newer = self.service.sync(force=True)
+        self.assertEqual(newer.status, "uploaded")
+        release_first.set()
+        old_run.join(5)
+
+        self.assertEqual(first_result[0].status, "uploaded")  # type: ignore[attr-defined]
+        self.assertEqual(self.service.get_config().last_uploaded_sha256, newer.content_sha256)
+
+    def test_corrupt_download_always_raises_cloud_sync_error(self) -> None:
+        good = io.BytesIO()
+        with ZipFile(good, "w", ZIP_DEFLATED) as archive:
+            archive.writestr("manifest.json", "{}")
+            archive.writestr("app.db", bytes(range(256)) * 4000)
+        corrupt_stream = bytearray(good.getvalue())
+        offset = corrupt_stream.find(b"app.db") + len(b"app.db") + 50
+        for index in range(offset, offset + 40):
+            corrupt_stream[index] ^= 0xFF
+        no_manifest = io.BytesIO()
+        with ZipFile(no_manifest, "w") as archive:
+            archive.writestr("app.db", b"x")
+        cases = {
+            "garbage": b"not a zip",
+            "truncated": good.getvalue()[:200],
+            "no manifest": no_manifest.getvalue(),
+            "corrupt deflate stream": bytes(corrupt_stream),
+        }
+        self._enable()
+        for name, payload in cases.items():
+            with self.subTest(name):
+                self.uploader.download = lambda _snapshot_id, data=payload: data  # type: ignore[method-assign]
+                with self.assertRaises(CloudSyncError):
+                    self.service.download_snapshot(1, self.settings.backup_dir)
+        self.assertFalse(self.settings.backup_dir.exists())
 
     def test_skips_within_15_minutes_unless_forced(self) -> None:
         self._enable()

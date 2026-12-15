@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 import os
+import time
 
 from PyQt6.QtCore import QCoreApplication, QTimer, Qt
 from PyQt6.QtGui import QCloseEvent
@@ -278,20 +279,31 @@ class AppWindow(QMainWindow):
         self._cloud_sync_runner.request_sync()
 
     def _run_cloud_sync_before_exit(self) -> None:
-        """Push the final state once, waiting at most CLOUD_SYNC_CLOSE_WAIT_SECONDS."""
+        """Push the final state once, waiting at most CLOUD_SYNC_CLOSE_WAIT_SECONDS in total."""
         if self._cloud_sync_close_done:
             return
         self._cloud_sync_close_done = True
         self._cloud_sync_timer.stop()
+        runner = self._cloud_sync_runner
+        deadline = time.monotonic() + CLOUD_SYNC_CLOSE_WAIT_SECONDS
         try:
-            if not self._cloud_sync_runner.is_running():
-                # force: data entered since the last periodic sync must reach the backup.
-                self._cloud_sync_runner.request_sync(force=True)
             self.hide()
-            if not self._cloud_sync_runner.wait(CLOUD_SYNC_CLOSE_WAIT_SECONDS):
+            if runner.is_running():
+                # A periodic sync may have snapshotted before the last sale: let it end,
+                # then push once more if time is left.
+                runner.wait(deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if not runner.is_running() and remaining > 0:
+                # force: data entered since the last periodic sync must reach the backup.
+                runner.request_sync(force=True)
+                runner.wait(remaining)
+            if runner.is_running():
                 LOGGER.warning("Cloud sync still running after %ss; closing anyway", CLOUD_SYNC_CLOSE_WAIT_SECONDS)
         except Exception as exc:
             LOGGER.warning("Cloud sync on close failed | error=%s", type(exc).__name__)
+        finally:
+            # An abandoned thread must not deliver signals into torn-down Qt objects.
+            runner.shutdown()
 
     def _run_manual_update_check(self) -> None:
         self._start_update_check("manual")

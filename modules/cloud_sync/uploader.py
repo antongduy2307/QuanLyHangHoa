@@ -11,6 +11,11 @@ from modules.cloud_sync.snapshot import DatabaseSnapshot
 
 SCHEMA_NAME = "desktop_sync"
 CONNECT_TIMEOUT_SECONDS = 10
+# Neon's pooler rejects the "options" startup parameter, so the timeout is set per
+# transaction. Together with TCP keepalives it stops a dead link from hanging a sync.
+STATEMENT_TIMEOUT_SQL = "SET LOCAL statement_timeout = '60s'"
+_KEEPALIVE_OPTIONS = {"keepalives": 1, "keepalives_idle": 30, "keepalives_interval": 10}
+_SSL_MODES_WITHOUT_ENCRYPTION = {"disable", "allow", "prefer"}
 HOURLY_WINDOW = timedelta(hours=24)
 DAILY_KEEP_DAYS = 30
 _INSUFFICIENT_PRIVILEGE_SQLSTATE = "42501"
@@ -90,6 +95,7 @@ class SnapshotUploader:
     def upload(self, snapshot: DatabaseSnapshot) -> UploadResult:
         with self._connect() as connection:
             with connection.cursor() as cursor:
+                cursor.execute(STATEMENT_TIMEOUT_SQL)
                 if not self._table_exists(cursor):
                     self._create_table(cursor)
                 cursor.execute(
@@ -108,6 +114,7 @@ class SnapshotUploader:
     def list_snapshots(self, limit: int = 20) -> list[SnapshotInfo]:
         with self._connect() as connection:
             with connection.cursor() as cursor:
+                cursor.execute(STATEMENT_TIMEOUT_SQL)
                 if not self._table_exists(cursor):
                     return []
                 cursor.execute(
@@ -129,6 +136,7 @@ class SnapshotUploader:
     def download(self, snapshot_id: int) -> bytes:
         with self._connect() as connection:
             with connection.cursor() as cursor:
+                cursor.execute(STATEMENT_TIMEOUT_SQL)
                 if not self._table_exists(cursor):
                     raise CloudSyncError("Chưa có bản sao lưu nào trên máy chủ.")
                 cursor.execute(f"SELECT content FROM {self._table} WHERE id = %s", (snapshot_id,))
@@ -143,10 +151,7 @@ class SnapshotUploader:
             import psycopg
 
             connect = psycopg.connect
-        options: dict[str, object] = {"connect_timeout": CONNECT_TIMEOUT_SECONDS}
-        if "sslmode" not in _conninfo_keys(self._connection_string):
-            options["sslmode"] = "require"
-        return connect(self._connection_string, **options)
+        return connect(self._connection_string, **_connect_options(self._connection_string))
 
     def _table_exists(self, cursor: Any) -> bool:
         cursor.execute("SELECT to_regclass(%s)", (self._table,))
@@ -175,7 +180,16 @@ class SnapshotUploader:
             raise
 
 
-def _conninfo_keys(connection_string: str) -> set[str]:
+def _connect_options(connection_string: str) -> dict[str, object]:
+    """Extra libpq parameters; sslmode/channel_binding only fill in what the URL omits."""
     from psycopg.conninfo import conninfo_to_dict
 
-    return set(conninfo_to_dict(connection_string))
+    params = conninfo_to_dict(connection_string)
+    options: dict[str, object] = {"connect_timeout": CONNECT_TIMEOUT_SECONDS, **_KEEPALIVE_OPTIONS}
+    sslmode = str(params.get("sslmode") or "require")
+    if "sslmode" not in params:
+        options["sslmode"] = sslmode
+    # Channel binding needs TLS; adding it to an explicitly unencrypted URL would fail.
+    if "channel_binding" not in params and sslmode not in _SSL_MODES_WITHOUT_ENCRYPTION:
+        options["channel_binding"] = "require"
+    return options

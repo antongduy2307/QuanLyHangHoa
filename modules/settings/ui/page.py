@@ -7,7 +7,6 @@ from typing import TYPE_CHECKING, Any
 from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QAbstractItemView,
-    QApplication,
     QCheckBox,
     QComboBox,
     QFormLayout,
@@ -31,6 +30,8 @@ from modules.settings.service import SettingsService, UI_SCALE_OPTIONS, get_ui_s
 from shared.widgets.ui_scale import apply_large_ui
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from modules.cloud_sync.service import SyncResult
 
 
@@ -202,6 +203,8 @@ class AttendanceInventoryDiagnosticsPanel(QGroupBox):
 class CloudSyncPanel(QGroupBox):
     """Settings for pushing DB snapshots to the shop's Postgres. Inactive until ``attach``."""
 
+    _DOWNLOAD_BUTTON_TEXT = "Tải bản sao lưu về…"
+
     def __init__(self) -> None:
         super().__init__("Đồng bộ lên mạng")
         self._runner: Any | None = None
@@ -212,7 +215,7 @@ class CloudSyncPanel(QGroupBox):
         self.enabled_checkbox = QCheckBox("Bật đồng bộ")
         self.save_button = QPushButton("Lưu")
         self.sync_now_button = QPushButton("Đồng bộ ngay")
-        self.download_button = QPushButton("Tải bản sao lưu về…")
+        self.download_button = QPushButton(self._DOWNLOAD_BUTTON_TEXT)
         self.status_label = QLabel("Chưa sẵn sàng.")
         self.status_label.setWordWrap(True)
         restore_hint = QLabel(
@@ -247,12 +250,19 @@ class CloudSyncPanel(QGroupBox):
         self._runner = runner
         runner.sync_started.connect(self._handle_sync_started)
         runner.sync_finished.connect(self._handle_sync_finished)
+        runner.sync_hung.connect(self._handle_sync_hung)
+        runner.snapshots_listed.connect(self._handle_snapshots_listed)
+        runner.snapshot_downloaded.connect(self._handle_snapshot_downloaded)
         config = runner.service.get_config()
         self.enabled_checkbox.setChecked(config.enabled)
         self._show_config(config)
         self._set_controls_enabled(True)
-        if runner.is_running():
+        if runner.is_hung():
+            self._handle_sync_hung()
+        elif runner.is_running():
             self._handle_sync_started()
+        if runner.is_task_running():
+            self._set_download_busy(True)
 
     def _set_controls_enabled(self, enabled: bool) -> None:
         for widget in (
@@ -263,6 +273,10 @@ class CloudSyncPanel(QGroupBox):
             self.download_button,
         ):
             widget.setEnabled(enabled)
+
+    def _set_download_busy(self, busy: bool, text: str = "Đang tải…") -> None:
+        self.download_button.setEnabled(not busy)
+        self.download_button.setText(text if busy else self._DOWNLOAD_BUTTON_TEXT)
 
     def _show_config(self, config: Any, note: str | None = None) -> None:
         # Imported lazily like MessageBox below: core.logging imports this package at startup.
@@ -297,12 +311,18 @@ class CloudSyncPanel(QGroupBox):
     def _handle_sync_now_clicked(self) -> None:
         if self._runner is None:
             return
-        if not self._runner.request_sync(force=True):
+        # Manual sync: ignore the 15-minute rule and upload even if the data is unchanged.
+        if not self._runner.request_sync(force=True, allow_unchanged=True):
             self.status_label.setText("Đang đồng bộ…")
 
     def _handle_sync_started(self) -> None:
         self.sync_now_button.setEnabled(False)
         self.status_label.setText("Đang đồng bộ…")
+
+    def _handle_sync_hung(self) -> None:
+        # The runner lets the next timer tick or this button start a fresh attempt.
+        self.sync_now_button.setEnabled(True)
+        self.status_label.setText("Đồng bộ đang treo… Lần đồng bộ sau sẽ thử lại, hoặc bấm \"Đồng bộ ngay\".")
 
     def _handle_sync_finished(self, result: SyncResult) -> None:
         if self._runner is None:
@@ -312,22 +332,19 @@ class CloudSyncPanel(QGroupBox):
         self._show_config(self._runner.service.get_config(), note)
 
     def _handle_download_clicked(self) -> None:
-        from modules.cloud_sync.uploader import CloudSyncError
-        from shared.widgets.message_box import MessageBox
-
         if self._runner is None:
             return
-        service = self._runner.service
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            snapshots = service.list_snapshots(20)
-        except CloudSyncError as exc:
-            snapshots = None
-            error_message = str(exc)
-        finally:
-            QApplication.restoreOverrideCursor()
-        if snapshots is None:
-            MessageBox.warning(self, "Tải bản sao lưu", error_message)
+        if self._runner.request_snapshot_list(20):
+            self._set_download_busy(True, "Đang tải danh sách…")
+
+    def _handle_snapshots_listed(self, snapshots: Any, error: str | None) -> None:
+        from shared.widgets.message_box import MessageBox
+
+        self._set_download_busy(False)
+        if self._runner is None:
+            return
+        if error:
+            MessageBox.warning(self, "Tải bản sao lưu", error)
             return
         if not snapshots:
             MessageBox.info(self, "Tải bản sao lưu", "Chưa có bản sao lưu nào trên máy chủ.")
@@ -344,24 +361,23 @@ class CloudSyncPanel(QGroupBox):
         if not accepted or chosen_label not in labels:
             return
         chosen = snapshots[labels.index(chosen_label)]
+        if self._runner.request_snapshot_download(chosen.id, self._runner.service.backup_dir):
+            self._set_download_busy(True, "Đang tải bản sao lưu…")
 
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            output_path = service.download_snapshot(chosen.id, service.backup_dir)
-        except (CloudSyncError, OSError) as exc:
-            output_path = None
-            error_message = str(exc)
-        finally:
-            QApplication.restoreOverrideCursor()
-        if output_path is None:
-            MessageBox.warning(self, "Tải bản sao lưu", error_message)
+    def _handle_snapshot_downloaded(self, output_path: Path | None, error: str | None) -> None:
+        from shared.widgets.message_box import MessageBox
+
+        self._set_download_busy(False)
+        if error or output_path is None:
+            MessageBox.warning(self, "Tải bản sao lưu", error or "Không tải được bản sao lưu.")
             return
+        data_dir = self._runner.service.data_dir if self._runner is not None else ""
         MessageBox.info(
             self,
             "Tải bản sao lưu",
             f"Đã tải về:\n{output_path}\n\n"
             "Để khôi phục: tắt ứng dụng, giải nén file zip, rồi chép app.db và attendance.db "
-            f"đè vào thư mục dữ liệu:\n{service.data_dir}",
+            f"đè vào thư mục dữ liệu:\n{data_dir}",
         )
         if hasattr(os, "startfile"):
             try:

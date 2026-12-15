@@ -4,11 +4,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import io
+import itertools
 import os
 from pathlib import Path
 import re
 import threading
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZipFile
 
 from core.config import Settings, get_settings
 from core.logging import get_logger
@@ -63,6 +64,8 @@ def sanitize_error_message(message: str, connection_string: str | None) -> str:
 
 def describe_status(config: CloudSyncConfig) -> str:
     if not config.connection_string:
+        if config.connection_string_protected:
+            return "Không đọc được chuỗi kết nối đã lưu (khác tài khoản Windows?). Hãy nhập lại."
         return "Chưa nhập chuỗi kết nối."
     suffix = "" if config.enabled else " (đồng bộ đang tắt)"
     attempt_at = _parse_time(config.last_attempt_at)
@@ -90,7 +93,10 @@ class CloudSyncService:
         self._uploader_factory = uploader_factory or SnapshotUploader
         self._clock = clock or (lambda: datetime.now().astimezone())
         self._config_lock = threading.Lock()
-        self._sync_lock = threading.Lock()
+        # Each sync gets a run id; only the newest run may record status, so a run the
+        # UI abandoned as hung cannot overwrite the result of a later attempt.
+        self._run_ids = itertools.count(1)
+        self._latest_run_id = 0
 
     @property
     def backup_dir(self) -> Path:
@@ -130,26 +136,29 @@ class CloudSyncService:
         )
         return config
 
-    def sync(self, force: bool = False) -> SyncResult:
-        """Upload a snapshot if needed. Never raises."""
-        if not self._sync_lock.acquire(blocking=False):
-            return SyncResult(status="skipped", reason="busy", message="Đang có một lần đồng bộ khác.")
+    def sync(self, force: bool = False, *, allow_unchanged: bool = False) -> SyncResult:
+        """Upload a snapshot if needed. Never raises.
+
+        ``force`` ignores the 15-minute rule; ``allow_unchanged`` (manual button only)
+        uploads even when the data hash equals the last uploaded one.
+        """
+        with self._config_lock:
+            run_id = next(self._run_ids)
+            self._latest_run_id = run_id
         connection_string: str | None = None
         try:
             config = self.get_config()
             connection_string = config.connection_string
-            return self._sync(config, force=force)
+            return self._sync(config, run_id, force=force, allow_unchanged=allow_unchanged)
         except Exception as exc:
             message = _user_error_message(exc, connection_string)
             LOGGER.warning("Cloud sync failed unexpectedly | error=%s", message)
             if connection_string:
                 try:
-                    self._record_status(connection_string, last_attempt_at=self._now_iso(), last_error=message)
+                    self._record_status(connection_string, run_id, last_attempt_at=self._now_iso(), last_error=message)
                 except Exception as record_exc:
                     LOGGER.warning("Cloud sync status not saved | error=%s", type(record_exc).__name__)
             return SyncResult(status="failed", reason="error", message=message)
-        finally:
-            self._sync_lock.release()
 
     def list_snapshots(self, limit: int = 20) -> list[SnapshotInfo]:
         connection_string = self._require_connection_string()
@@ -170,10 +179,11 @@ class CloudSyncService:
             raise CloudSyncError(message) from None
         try:
             with ZipFile(io.BytesIO(data)) as archive:
-                if MANIFEST_NAME not in archive.namelist() or archive.testzip() is not None:
-                    raise BadZipFile("missing manifest or corrupt member")
-        except BadZipFile:
-            raise CloudSyncError("Bản sao lưu tải về bị hỏng.") from None
+                valid = MANIFEST_NAME in archive.namelist() and archive.testzip() is None
+        except Exception:  # BadZipFile, zlib.error, EOFError, ... all mean a corrupt download
+            valid = False
+        if not valid:
+            raise CloudSyncError("Bản sao lưu tải về bị hỏng.")
         dest_dir.mkdir(parents=True, exist_ok=True)
         output_path = dest_dir / f"cloud-backup-{snapshot_id}.zip"
         temp_path = output_path.with_name(f"{output_path.name}.part")
@@ -182,7 +192,7 @@ class CloudSyncService:
         LOGGER.info("Cloud sync snapshot downloaded | snapshot_id=%s | path=%s", snapshot_id, output_path)
         return output_path
 
-    def _sync(self, config: CloudSyncConfig, *, force: bool) -> SyncResult:
+    def _sync(self, config: CloudSyncConfig, run_id: int, *, force: bool, allow_unchanged: bool) -> SyncResult:
         if not config.enabled:
             return SyncResult(status="skipped", reason="disabled", message="Chưa bật đồng bộ.")
         if not config.connection_string:
@@ -196,12 +206,14 @@ class CloudSyncService:
             if timedelta(0) <= elapsed < SYNC_INTERVAL - _SYNC_INTERVAL_TOLERANCE:
                 return SyncResult(status="skipped", reason="too_soon", message="Vừa đồng bộ chưa đủ 15 phút.")
 
-        snapshot = create_snapshot(self._snapshot_sources(), work_dir=self._settings.temp_dir, now=now)
+        snapshot = create_snapshot(self._snapshot_sources(), now=now)
         if "app.db" in snapshot.missing_files:
             message = "Không tìm thấy file dữ liệu app.db để đồng bộ."
-            self._record_status(config.connection_string, last_attempt_at=now.isoformat(timespec="seconds"), last_error=message)
+            self._record_status(
+                config.connection_string, run_id, last_attempt_at=now.isoformat(timespec="seconds"), last_error=message
+            )
             return SyncResult(status="failed", reason="missing_db", message=message)
-        if snapshot.content_sha256 == config.last_uploaded_sha256:
+        if not allow_unchanged and snapshot.content_sha256 == config.last_uploaded_sha256:
             return SyncResult(
                 status="skipped",
                 reason="unchanged",
@@ -214,12 +226,15 @@ class CloudSyncService:
         except Exception as exc:
             message = _user_error_message(exc, config.connection_string)
             LOGGER.warning("Cloud sync upload failed | error=%s", message)
-            self._record_status(config.connection_string, last_attempt_at=now.isoformat(timespec="seconds"), last_error=message)
+            self._record_status(
+                config.connection_string, run_id, last_attempt_at=now.isoformat(timespec="seconds"), last_error=message
+            )
             return SyncResult(status="failed", reason="error", message=message, content_sha256=snapshot.content_sha256)
 
         now_iso = now.isoformat(timespec="seconds")
         self._record_status(
             config.connection_string,
+            run_id,
             last_uploaded_sha256=snapshot.content_sha256,
             last_success_at=now_iso,
             last_attempt_at=now_iso,
@@ -240,8 +255,11 @@ class CloudSyncService:
             deleted_count=upload.deleted_count,
         )
 
-    def _record_status(self, used_connection_string: str, **changes: object) -> None:
+    def _record_status(self, used_connection_string: str, run_id: int, **changes: object) -> None:
         with self._config_lock:
+            if run_id != self._latest_run_id:
+                LOGGER.info("Cloud sync result of an older run dropped | run_id=%s | latest=%s", run_id, self._latest_run_id)
+                return
             config = load_config(self._config_path)
             if config.connection_string != used_connection_string:
                 # The user switched target while this sync ran; its result no longer applies.

@@ -55,7 +55,7 @@ class CloudSyncIntegrationTestCase(unittest.TestCase):
 
     def test_upload_creates_table_then_list_download_and_retention(self) -> None:
         uploader = self._uploader()
-        snapshot = create_snapshot((("app.db", self.app_db),), work_dir=self.root / "work")
+        snapshot = create_snapshot((("app.db", self.app_db),))
 
         first = uploader.upload(snapshot)
         listed = uploader.list_snapshots(20)
@@ -77,7 +77,7 @@ class CloudSyncIntegrationTestCase(unittest.TestCase):
         too_old_id, older_same_hour_id, newer_same_hour_id = (row[0] for row in rows)
 
         _write_sqlite(self.app_db, rows=1)
-        second = uploader.upload(create_snapshot((("app.db", self.app_db),), work_dir=self.root / "work"))
+        second = uploader.upload(create_snapshot((("app.db", self.app_db),)))
 
         remaining = {item.id for item in uploader.list_snapshots(50)}
         self.assertNotIn(too_old_id, remaining)
