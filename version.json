@@ -1,11 +1,11 @@
 {
-  "version": "0.8.12",
-  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.12/QuanLyHangHoa-Setup-v0.8.12.exe",
+  "version": "0.8.13",
+  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.13/QuanLyHangHoa-Setup-v0.8.13.exe",
   "notes": [
-    "Sửa lỗi cập nhật bị kẹt ở bước \"Preparing to Install\" khi còn cửa sổ ứng dụng đang mở.",
-    "Lần cài này: nếu bộ cài báo ứng dụng đang mở, giữ lựa chọn tự động đóng rồi bấm Next và đợi khoảng 30 giây.",
-    "Từ bản này, cập nhật tự cài không cần bấm Next và ứng dụng tự mở lại sau khi cài.",
-    "Chỉ mở được 1 cửa sổ ứng dụng; mở thêm lần nữa sẽ đưa cửa sổ đang mở lên trước."
+    "Sửa lỗi cột \"Dư nợ khách hàng\" không giảm sau khi sửa ngày hoặc số tiền của một khoản trả nợ.",
+    "Lần mở đầu tiên sau khi cập nhật, ứng dụng tự sửa lại sổ công nợ cũ (có sao lưu trước). Tổng nợ của từng khách không thay đổi.",
+    "Bảng công nợ của khách xếp đúng thứ tự cộng dồn; phiếu trả hàng hoàn tiền ngay chỉ hiện phần được trừ vào nợ.",
+    "Nếu bộ cài báo ứng dụng đang mở: giữ lựa chọn tự động đóng, bấm Next và đợi khoảng 30 giây."
   ],
   "min_required_version": "0.8.10"
 }
