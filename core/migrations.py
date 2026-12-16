@@ -17,6 +17,9 @@ MIGRATION_INVOICE_PAYMENT_V1 = "migrate_customer_invoice_payments_to_debt_paymen
 # Marker name for the run-once wrapper. Bumped from v1 because v1 ran on every startup and
 # rewrote invoice charges/payments; v2 runs the corrected normalizer exactly once per database.
 MIGRATION_INVOICE_PAYMENT_ONCE_NAME = "customer_invoice_payments_v2"
+# Edited debt payments whose original row stayed at the pre-edit date (fixed in
+# CustomerService.update_debt_payment); see repair_debt_payment_datetimes_once.
+MIGRATION_DEBT_PAYMENT_DATETIME_NAME = "debt_payment_single_datetime_v1"
 MIGRATIONS_TABLE = "app_migrations"
 DEBT_PAYMENT_REF_ID_BASE = 8_100_000_000_000_000
 
@@ -213,6 +216,173 @@ def _log_result(name: str, result: CustomerInvoicePaymentMigrationResult) -> Non
     )
 
 
+@dataclass(slots=True)
+class DebtPaymentDatetimeRepairResult:
+    split_payments_found: int = 0
+    payments_repaired: int = 0
+    rows_updated: int = 0
+    damaged_payments_skipped: list[str] = field(default_factory=list)
+    customers_recomputed: int = 0
+    skipped_already_applied: bool = False
+    backup_path: Path | None = None
+    warnings: list[str] = field(default_factory=list)
+
+
+def repair_debt_payment_datetimes_once(
+    engine: Engine,
+    *,
+    db_path: Path | None = None,
+    backup_dir: Path | None = None,
+) -> DebtPaymentDatetimeRepairResult:
+    """Put every row of an edited debt payment back on one datetime, once per database.
+
+    Editing a payment used to give the rollback and replacement rows the edited datetime
+    while the original row kept the old one. Balances are summed by datetime, so every
+    running balance between the two dates was off by the payment amount and the edited
+    payment showed no drop in debt. Only datetimes move (to the latest replacement row's,
+    the one the debt tab shows), so each customer's total debt is unchanged.
+    """
+
+    name = MIGRATION_DEBT_PAYMENT_DATETIME_NAME
+    result = DebtPaymentDatetimeRepairResult()
+    try:
+        with engine.begin() as connection:
+            _ensure_migrations_table(connection)
+            if _is_migration_applied(connection, name):
+                result.skipped_already_applied = True
+                return result
+            _repair_debt_payment_datetimes(connection, result, name=name, db_path=db_path, backup_dir=backup_dir)
+            note = None
+            if result.damaged_payments_skipped:
+                note = "left unchanged, rows do not net to the latest replacement: " + ", ".join(
+                    result.damaged_payments_skipped
+                )
+            try:
+                _mark_migration_applied(connection, name, note=note)
+            except IntegrityError as exc:
+                raise _MigrationAppliedConcurrently from exc
+    except _MigrationAppliedConcurrently:
+        LOGGER.warning("%s | already applied by a concurrent startup, skipped", name)
+        return DebtPaymentDatetimeRepairResult(skipped_already_applied=True)
+    except OperationalError as exc:
+        if "readonly" not in str(exc).lower():
+            raise
+        result.warnings.append("Database is readonly; debt payment datetime repair was skipped.")
+        LOGGER.warning("%s | readonly database, skipped", name)
+        return result
+
+    LOGGER.info(
+        "%s | split_found=%s | repaired=%s | rows_updated=%s | damaged_skipped=%s | customers_recomputed=%s | backup=%s | warnings=%s",
+        name,
+        result.split_payments_found,
+        result.payments_repaired,
+        result.rows_updated,
+        result.damaged_payments_skipped,
+        result.customers_recomputed,
+        result.backup_path,
+        len(result.warnings),
+    )
+    return result
+
+
+def _repair_debt_payment_datetimes(
+    connection: object,
+    result: DebtPaymentDatetimeRepairResult,
+    *,
+    name: str,
+    db_path: Path | None,
+    backup_dir: Path | None,
+) -> None:
+    rows = (
+        connection.execute(
+            text(
+                "SELECT l.id, l.customer_id, l.ref_id, l.event_type, l.amount_delta, l.transaction_datetime, l.created_at "
+                "FROM customer_balance_ledgers AS l "
+                "JOIN ("
+                "  SELECT customer_id, ref_id FROM customer_balance_ledgers "
+                "  WHERE ref_type = 'DEBT_PAYMENT' GROUP BY customer_id, ref_id HAVING COUNT(*) > 1"
+                ") AS edited ON edited.customer_id = l.customer_id AND edited.ref_id = l.ref_id "
+                "WHERE l.ref_type = 'DEBT_PAYMENT' "
+                "ORDER BY l.customer_id ASC, l.ref_id ASC, l.id ASC"
+            )
+        )
+        .mappings()
+        .all()
+    )
+    groups: dict[tuple[int, int], list[RowMapping]] = {}
+    for row in rows:
+        groups.setdefault((int(row["customer_id"]), int(row["ref_id"])), []).append(row)
+
+    # (row ids to update, stored datetime value to write, customer id)
+    repairs: list[tuple[list[int], object, int]] = []
+    for (customer_id, ref_id), group in groups.items():
+        # init_db already fills a NULL transaction_datetime from created_at; the fallback is defensive.
+        stored = [row["transaction_datetime"] if row["transaction_datetime"] is not None else row["created_at"] for row in group]
+        try:
+            if any(value is None for value in stored):
+                raise ValueError("ledger row without datetime")
+            parsed = [_to_datetime(value) for value in stored]
+        except ValueError as exc:
+            # Never block app startup over one unreadable row.
+            message = f"customer {customer_id} ref {ref_id}: {exc}, skipped"
+            result.warnings.append(message)
+            LOGGER.warning("%s | %s", name, message)
+            continue
+        if len(set(parsed)) == 1:
+            continue
+        result.split_payments_found += 1
+        replacements = [index for index, row in enumerate(group) if str(row["event_type"]) == "DEBT_PAYMENT"]
+        net = sum((_to_decimal(row["amount_delta"]) for row in group), start=Decimal("0"))
+        # A healthy edited payment nets to its latest replacement row. Otherwise rows were lost
+        # (see _edited_payment_lost_replacement); moving them would only hide that.
+        if not replacements or net != _to_decimal(group[replacements[-1]]["amount_delta"]):
+            label = f"customer {customer_id} ref {ref_id}"
+            result.damaged_payments_skipped.append(label)
+            message = f"{label}: rows do not net to the latest replacement, left unchanged (manual repair needed)"
+            result.warnings.append(message)
+            LOGGER.warning("%s | %s", name, message)
+            continue
+        target_value = stored[replacements[-1]]
+        # Compare stored values, not parsed ones: a NULL transaction_datetime (shown through
+        # created_at) sorts first in SQL, so it must be written too.
+        row_ids = [int(row["id"]) for row in group if row["transaction_datetime"] != target_value]
+        repairs.append((row_ids, target_value, customer_id))
+
+    if not repairs:
+        LOGGER.info("%s | no edited payment spans more than one datetime", name)
+        return
+
+    result.backup_path = _create_database_backup(db_path, backup_dir, result, name=name)
+    affected_customers: set[int] = set()
+    for row_ids, target_value, customer_id in repairs:
+        for ledger_id in row_ids:
+            connection.execute(
+                text("UPDATE customer_balance_ledgers SET transaction_datetime = :value WHERE id = :ledger_id"),
+                {"value": _to_sql_value(target_value), "ledger_id": ledger_id},
+            )
+        result.rows_updated += len(row_ids)
+        result.payments_repaired += 1
+        affected_customers.add(customer_id)
+
+    for customer_id in sorted(affected_customers):
+        before = connection.execute(
+            text("SELECT current_balance FROM customers WHERE id = :customer_id"),
+            {"customer_id": customer_id},
+        ).scalar_one_or_none()
+        _recompute_customer_balance(connection, customer_id)
+        after = connection.execute(
+            text("SELECT current_balance FROM customers WHERE id = :customer_id"),
+            {"customer_id": customer_id},
+        ).scalar_one_or_none()
+        if before is not None and _to_decimal(before) != _to_decimal(after):
+            # Moving datetimes cannot change a sum; a difference means current_balance had
+            # already drifted from the ledger, which the app's own recompute would also correct.
+            message = f"customer {customer_id}: current_balance {before} -> {after} (was out of sync with ledger)"
+            result.warnings.append(message)
+            LOGGER.warning("%s | %s", name, message)
+        result.customers_recomputed += 1
+
+
 class _MigrationAppliedConcurrently(Exception):
     """The run-once marker was inserted by another process between our check and insert."""
 
@@ -277,7 +447,7 @@ def _list_customer_paid_invoices(connection: object) -> list[RowMapping]:
 def _create_database_backup(
     db_path: Path | None,
     backup_dir: Path | None,
-    result: CustomerInvoicePaymentMigrationResult,
+    result: CustomerInvoicePaymentMigrationResult | DebtPaymentDatetimeRepairResult,
     *,
     name: str,
 ) -> Path | None:

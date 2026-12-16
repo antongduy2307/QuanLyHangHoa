@@ -6,7 +6,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from core.config import get_settings
-from core.migrations import run_customer_invoice_payment_migration_once
+from core.migrations import repair_debt_payment_datetimes_once, run_customer_invoice_payment_migration_once
 from core.utils import ensure_directories
 
 
@@ -206,6 +206,11 @@ def init_db() -> None:
     # Must run at most once per database: re-running it rewrites ledger rows that later
     # features (mixed sale/return invoices, edited invoice payments) produce legitimately.
     run_customer_invoice_payment_migration_once(
+        ENGINE,
+        db_path=settings.db_path,
+        backup_dir=settings.backup_dir,
+    )
+    repair_debt_payment_datetimes_once(
         ENGINE,
         db_path=settings.db_path,
         backup_dir=settings.backup_dir,

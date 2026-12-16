@@ -387,6 +387,12 @@ class CustomerService:
             # the old startup migration may have lost a replacement row. Either way the edit must
             # leave the reference at exactly -new_amount.
             reference_ledgers = self._repository.list_ledgers_by_ref(customer.id, "DEBT_PAYMENT", original_ledger.ref_id)
+            # All rows of one payment share one datetime. The rollback and replacement below take
+            # the edited datetime, so the rows already there move with them; a row left at the old
+            # date makes every running balance between the two dates wrong, and the edited payment
+            # then shows no drop in "Dư nợ khách hàng".
+            for ledger in reference_ledgers:
+                ledger.transaction_datetime = effective_payment_datetime
             rollback_amount = sum((ledger.amount_delta for ledger in reference_ledgers), start=Decimal("0")) * Decimal("-1")
             if rollback_amount != Decimal("0"):
                 self._append_balance_ledger(
