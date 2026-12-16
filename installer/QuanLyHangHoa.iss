@@ -16,7 +16,12 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppDirName}
 DefaultGroupName={#MyAppName}
-DisableProgramGroupPage=no
+DisableProgramGroupPage=yes
+; A running app locks its files. Ask it to close (the app exits on Restart Manager's
+; request since 0.8.12); if it does not respond (older versions), force-close it.
+CloseApplications=force
+; The [Run] entry relaunches the app, also after a silent update.
+RestartApplications=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -42,4 +47,6 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{commondesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
+; No skipifsilent: the in-app updater installs with /SILENT and the app must come back.
+; postinstall entries run with the original (non-elevated) user's credentials.
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall

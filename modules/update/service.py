@@ -19,7 +19,9 @@ LOGGER = get_logger(__name__)
 _ALLOWED_URL_SCHEMES = {"http", "https"}
 _TIMEOUT_PROPERTY = "updateTimedOut"
 _WRITE_ERROR_PROPERTY = "updateWriteError"
-_INSTALLER_ARGS: tuple[str, ...] = ("/NORESTART",)
+# Install without wizard pages (progress window only); close any app window still open
+# (the installer also force-closes it if it does not respond) and relaunch the app after.
+_INSTALLER_ARGS: tuple[str, ...] = ("/SILENT", "/SP-", "/CLOSEAPPLICATIONS", "/NORESTART")
 _RETRYABLE_NETWORK_ERRORS = {
     QNetworkReply.NetworkError.TimeoutError,
     QNetworkReply.NetworkError.TemporaryNetworkFailureError,

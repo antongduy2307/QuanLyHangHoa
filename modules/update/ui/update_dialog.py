@@ -73,7 +73,12 @@ class UpdateDialog(QDialog):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         if self._result.is_forced_update:
-            event.ignore()
+            # Closing the window (X) of a forced update means leaving the app, like the
+            # "Thoát ứng dụng" button. Ignoring it left a stuck window behind that users
+            # worked around by opening the app again, which then blocked the installer.
+            self.selected_action = "exit"
+            event.accept()
+            self.done(QDialog.DialogCode.Rejected)
             return
         super().closeEvent(event)
 

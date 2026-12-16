@@ -26,6 +26,8 @@ from shell.navigation import NavigationTabs
 
 LOGGER = get_logger(__name__)
 CLOUD_SYNC_INTERVAL_MS = 15 * 60 * 1000
+# Keep well under ~25 s: when the installer closes the app, Windows Restart Manager
+# force-kills it after about 30 s (CloseApplications=force).
 CLOUD_SYNC_CLOSE_WAIT_SECONDS = 10.0
 
 # oakdkoasdskadm
@@ -278,6 +280,32 @@ class AppWindow(QMainWindow):
     def _run_periodic_cloud_sync(self) -> None:
         self._cloud_sync_runner.request_sync()
 
+    def shutdown_for_system_request(self) -> None:
+        """Exit because Windows (installer/Restart Manager) asked the app to close.
+
+        Exits the event loop directly instead of closing windows: a modal dialog that
+        refuses to close (e.g. the forced update dialog) must not keep the installer waiting.
+        """
+        try:
+            self._run_cloud_sync_before_exit()
+        finally:
+            app = QCoreApplication.instance()
+            if app is not None:
+                app.exit(0)
+
+    def bring_to_front(self) -> None:
+        """Show this window on top (another launch of the app was blocked)."""
+        if self._cloud_sync_close_done:
+            return  # already closing; do not show the hidden window again
+        self.setWindowState((self.windowState() & ~Qt.WindowState.WindowMinimized) | Qt.WindowState.WindowActive)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        modal = QApplication.activeModalWidget()
+        if modal is not None:
+            modal.raise_()
+            modal.activateWindow()
+
     def _run_cloud_sync_before_exit(self) -> None:
         """Push the final state once, waiting at most CLOUD_SYNC_CLOSE_WAIT_SECONDS in total."""
         if self._cloud_sync_close_done:
@@ -423,7 +451,8 @@ class AppWindow(QMainWindow):
         MessageBox.info(
             self,
             "Cập nhật ứng dụng",
-            "Installer mới đã được tải xong. Ứng dụng sẽ đóng để bắt đầu cài đè lên bản hiện tại.",
+            "Đã tải xong bản mới. Ứng dụng sẽ đóng và tự cài đặt.\n\n"
+            "Nếu Windows hỏi cho phép thay đổi, bấm Yes. Cài xong ứng dụng tự mở lại.",
         )
         app = QCoreApplication.instance()
         if app is not None:

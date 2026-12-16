@@ -400,7 +400,8 @@ class UpdateServiceTestCase(unittest.TestCase):
         content = launcher_path.read_text(encoding="utf-8")
         self.assertIn('set "TARGET_PID=4321"', content)
         self.assertIn(f'set "INSTALLER_PATH={str(installer_path.resolve())}"', content)
-        self.assertIn('start "" "%INSTALLER_PATH%" /NORESTART', content)
+        # Silent install that closes still-open app windows, so shop users click nothing.
+        self.assertIn('start "" "%INSTALLER_PATH%" /SILENT /SP- /CLOSEAPPLICATIONS /NORESTART', content)
         self.assertIn("tasklist /FI", content)
 
     def _pump_events(self, *, timeout_seconds: float = 0.1) -> None:
