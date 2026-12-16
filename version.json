@@ -1,10 +1,11 @@
 {
-  "version": "0.8.11",
-  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.11/QuanLyHangHoa-Setup-v0.8.11.exe",
+  "version": "0.8.12",
+  "installer_url": "https://github.com/antongduy2307/QuanLyHangHoa/releases/download/v0.8.12/QuanLyHangHoa-Setup-v0.8.12.exe",
   "notes": [
-    "Thêm sao lưu dữ liệu lên mạng: vào Cài đặt → Đồng bộ lên mạng, dán chuỗi kết nối được cấp rồi bật đồng bộ.",
-    "Khi bật, app tự đẩy bản sao dữ liệu lên mạng 15 phút một lần nếu có thay đổi, và một lần khi đóng app. Mất mạng vẫn bán hàng bình thường.",
-    "Có thể tải lại bản sao lưu từ mạng ngay trong Cài đặt."
+    "Sửa lỗi cập nhật bị kẹt ở bước \"Preparing to Install\" khi còn cửa sổ ứng dụng đang mở.",
+    "Lần cài này: nếu bộ cài báo ứng dụng đang mở, giữ lựa chọn tự động đóng rồi bấm Next và đợi khoảng 30 giây.",
+    "Từ bản này, cập nhật tự cài không cần bấm Next và ứng dụng tự mở lại sau khi cài.",
+    "Chỉ mở được 1 cửa sổ ứng dụng; mở thêm lần nữa sẽ đưa cửa sổ đang mở lên trước."
   ],
   "min_required_version": "0.8.10"
 }
