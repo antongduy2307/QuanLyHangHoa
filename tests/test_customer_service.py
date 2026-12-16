@@ -297,8 +297,8 @@ class CustomerServiceTestCase(unittest.TestCase):
         self.assertEqual(updated.event_type, "DEBT_PAYMENT")
         self.assertEqual(updated.amount_delta, Decimal("-40"))
         self.assertEqual(customer.current_balance, Decimal("-40"))
-        self.assertEqual(len(original_ledgers), 3)
-        self.assertTrue(any(entry.event_type == "DEBT_PAYMENT_EDIT_ROLLBACK" and entry.amount_delta == Decimal("25") for entry in original_ledgers))
+        # Edited in place: still one row, the original one.
+        self.assertEqual([(entry.id, entry.amount_delta) for entry in original_ledgers], [(ledger.id, Decimal("-40"))])
 
     def test_update_debt_payment_does_not_change_total_sales(self) -> None:
         self.service.increase_sales(self.customer_id, Decimal("120"))

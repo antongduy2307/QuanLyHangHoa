@@ -8,6 +8,7 @@ from decimal import Decimal
 from sqlalchemy.orm import Session, sessionmaker
 
 from core.exceptions import ValidationError
+from core.logging import get_logger
 from modules.customer.dto import CustomerDTO
 from modules.customer.mappers import to_dto
 from modules.customer.models import CustomerBalanceLedger
@@ -18,6 +19,9 @@ from modules.returns.repository import ReturnsRepository
 from modules.sales.models import Invoice
 from modules.sales.repository import SalesRepository
 from modules.sales.service import SalesService
+
+
+LOGGER = get_logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +50,9 @@ class CustomerDebtEntry:
     source_ref_type: str | None = None
     source_ref_id: int | None = None
     sort_datetime: datetime | None = None
+    # Position of the entry's ledger row in the order balances are summed. When set, the
+    # debt tab is ordered by it, so each shown balance follows from the row before it.
+    ledger_position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,10 +188,14 @@ class CustomerController:
             repository.use_session(session)
             service = CustomerService(repository)
             with session.begin():
-                source_invoice_id = self._payment_source_invoice_id(repository.get_ledger(ledger_id))
+                linked_before = self._payment_source_invoice_id(repository.get_ledger(ledger_id))
                 ledger = service.update_debt_payment(ledger_id, amount, note=note, payment_datetime=payment_datetime)
-                if source_invoice_id is not None:
-                    self._build_sales_service(session, service).sync_paid_amount_from_payments(source_invoice_id)
+                # The kept row may carry the link of another row of the payment (old-style edits).
+                linked_after = self._payment_source_invoice_id(ledger)
+                sales_service = None
+                for invoice_id in sorted({linked_before, linked_after} - {None}):
+                    sales_service = sales_service or self._build_sales_service(session, service)
+                    sales_service.sync_paid_amount_from_payments(invoice_id)
             return ledger
         finally:
             session.close()
@@ -311,6 +322,7 @@ class CustomerController:
         returns_repository.session.close()
         customer_repository.session.close()
 
+        ledger_positions = {ledger.id: position for position, ledger in enumerate(ledgers)}
         invoice_ledgers = self._group_ledgers_by_ref(ledgers, "INVOICE")
         return_ledgers = self._group_ledgers_by_ref(ledgers, "RETURN")
         invoice_id_by_code = {invoice.invoice_code: invoice.id for invoice in invoices}
@@ -338,6 +350,7 @@ class CustomerController:
                 source_ref_type=ledger.source_ref_type,
                 source_ref_id=ledger.source_ref_id,
                 sort_datetime=ledger.effective_transaction_datetime,
+                ledger_position=ledger_positions.get(ledger.id),
             )
             for ledger in ledgers
             if ledger.event_type in {"OPENING_BALANCE", "BALANCE_ADJUSTMENT", "ADJUSTMENT", "MANUAL", "CUSTOMER_BALANCE_ADJUSTMENT", "INITIAL_DEBT"}
@@ -349,12 +362,14 @@ class CustomerController:
                 transaction_kind="INVOICE",
                 transaction_datetime=invoice_timeline_datetimes[invoice.id],
                 transaction_type="Bán + trả hàng" if getattr(invoice, "has_return_lines", False) else "Bán hàng",
-                amount=getattr(invoice, "net_amount", invoice.total_amount),
+                # What the invoice put on the debt, so the shown balances add up row by row.
+                amount=self._ledger_net(invoice_ledgers[invoice.id]),
                 balance_after=invoice_balances[invoice.id],
                 display_order=self._DEFAULT_DISPLAY_ORDER["INVOICE"],
                 source_ref_type="INVOICE",
                 source_ref_id=invoice.id,
                 sort_datetime=invoice_timeline_datetimes[invoice.id],
+                ledger_position=ledger_positions.get(invoice_ledgers[invoice.id][-1].id),
             )
             for invoice in invoices
             if invoice.id in invoice_balances and invoice.id in invoice_timeline_datetimes
@@ -365,12 +380,15 @@ class CustomerController:
                 transaction_kind="RETURN",
                 transaction_datetime=return_timeline_datetimes[return_invoice.id],
                 transaction_type="Trả hàng",
-                amount=return_invoice.total_amount,
+                # What the return took off the debt: a refund-now return only lowers the debt
+                # as far as it was positive, the rest was paid back in cash.
+                amount=-self._ledger_net(return_ledgers[return_invoice.id]),
                 balance_after=return_balances[return_invoice.id],
                 display_order=self._DEFAULT_DISPLAY_ORDER["RETURN"],
                 source_ref_type="RETURN",
                 source_ref_id=return_invoice.id,
                 sort_datetime=return_timeline_datetimes[return_invoice.id],
+                ledger_position=ledger_positions.get(return_ledgers[return_invoice.id][-1].id),
             )
             for return_invoice in return_invoices
             if return_invoice.id in return_balances and return_invoice.id in return_timeline_datetimes
@@ -387,6 +405,7 @@ class CustomerController:
                 source_ref_type=self._ledger_source_ref_type(ledger, invoice_id_by_code),
                 source_ref_id=self._ledger_source_ref_id(ledger, invoice_id_by_code),
                 sort_datetime=ledger.effective_transaction_datetime,
+                ledger_position=ledger_positions.get(ledger.id),
             )
             for ledger in debt_payments
         )
@@ -534,6 +553,14 @@ class CustomerController:
         )
 
     def _sort_debt_history_entries(self, entries: list[CustomerDebtEntry]) -> None:
+        if all(entry.ledger_position is not None for entry in entries):
+            # Newest first, in exactly the order balance_after was summed.
+            entries.sort(key=lambda entry: entry.ledger_position, reverse=True)
+            return
+        LOGGER.warning(
+            "Debt history entry without a ledger position; falling back to datetime order | entries=%s",
+            [(entry.transaction_kind, entry.transaction_id) for entry in entries if entry.ledger_position is None],
+        )
         entries.sort(
             key=lambda entry: (
                 entry.transaction_datetime,
@@ -573,6 +600,10 @@ class CustomerController:
         if source_invoice_id is not None and source_invoice_id in invoice_datetime_by_id:
             return invoice_datetime_by_id[source_invoice_id]
         return ledger.effective_transaction_datetime
+
+    @staticmethod
+    def _ledger_net(entries: Sequence[CustomerBalanceLedger]) -> Decimal:
+        return sum((entry.amount_delta for entry in entries), start=Decimal("0"))
 
     @staticmethod
     def _reference_effective_datetime(entries: Sequence[CustomerBalanceLedger]) -> datetime:

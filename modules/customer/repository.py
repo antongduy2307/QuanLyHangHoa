@@ -189,6 +189,8 @@ class CustomerRepository:
         return debt_payment_exists is not None
 
     def _latest_debt_payments(self, entries: Sequence[CustomerBalanceLedger]) -> list[CustomerBalanceLedger]:
+        # A payment is one row; this only picks among rows of a reference the single-row
+        # migration left unfolded (unreadable datetime).
         latest_by_ref_id: dict[int, CustomerBalanceLedger] = {}
         for entry in entries:
             if entry.ref_id not in latest_by_ref_id:

@@ -233,8 +233,8 @@ class CustomerService:
     ) -> Decimal:
         """Amount received through debt payments linked to a source (positive = received).
 
-        Sums every row of each linked payment reference, so edited payments
-        (rollback + replacement rows) count at their latest amount.
+        Sums every row of each linked payment reference. A payment is one row; summing
+        also stays right for references not yet folded by the single-row migration.
         """
         normalized_source_ref_type = self._require_text(source_ref_type, "source_ref_type")
         self._repository.session.flush()
@@ -371,66 +371,54 @@ class CustomerService:
         note: str | None = None,
         payment_datetime: datetime | None = None,
     ) -> CustomerBalanceLedger:
+        """Change a debt payment's amount, note and datetime in place.
+
+        A payment is exactly one ledger row. Edits used to append a rollback row and a
+        replacement row instead; the debt tab shows one line per payment, so any split of
+        those rows across dates or orderings made its running balances disagree with the
+        ledger. Leftover rows of such older edits are folded into the kept row here.
+        """
         session = self._repository.session
         normalized_amount = self._require_positive_decimal(new_amount, "new_amount")
         transaction_context = nullcontext() if session.in_transaction() else session.begin()
 
         with transaction_context:
-            original_ledger = self._repository.get_ledger(ledger_id)
-            if original_ledger.event_type != "DEBT_PAYMENT" or original_ledger.ref_type != "DEBT_PAYMENT":
+            selected = self._repository.get_ledger(ledger_id)
+            if selected.event_type != "DEBT_PAYMENT" or selected.ref_type != "DEBT_PAYMENT":
                 raise ValidationError("Giao dịch được chọn không phải là giao dịch trả nợ hợp lệ.")
-            customer = self._repository.get_customer(original_ledger.customer_id)
-            effective_payment_datetime = payment_datetime or original_ledger.effective_transaction_datetime
+            customer = self._repository.get_customer(selected.customer_id)
+            effective_payment_datetime = payment_datetime or selected.effective_transaction_datetime
 
-            # Reverse the net of the whole payment reference, not just the selected row: after
-            # earlier edits the reference holds rollback + replacement rows, and data damaged by
-            # the old startup migration may have lost a replacement row. Either way the edit must
-            # leave the reference at exactly -new_amount.
-            reference_ledgers = self._repository.list_ledgers_by_ref(customer.id, "DEBT_PAYMENT", original_ledger.ref_id)
-            # All rows of one payment share one datetime. The rollback and replacement below take
-            # the edited datetime, so the rows already there move with them; a row left at the old
-            # date makes every running balance between the two dates wrong, and the edited payment
-            # then shows no drop in "Dư nợ khách hàng".
-            for ledger in reference_ledgers:
-                ledger.transaction_datetime = effective_payment_datetime
-            rollback_amount = sum((ledger.amount_delta for ledger in reference_ledgers), start=Decimal("0")) * Decimal("-1")
-            if rollback_amount != Decimal("0"):
-                self._append_balance_ledger(
-                    customer,
-                    amount_delta=rollback_amount,
-                    ref_type="DEBT_PAYMENT",
-                    ref_id=original_ledger.ref_id,
-                    event_type="DEBT_PAYMENT_EDIT_ROLLBACK",
-                    note=f"Rollback debt payment {original_ledger.ref_id}",
-                    transaction_datetime=effective_payment_datetime,
-                    source_ref_type=original_ledger.source_ref_type,
-                    source_ref_id=original_ledger.source_ref_id,
-                    display_order=original_ledger.display_order,
-                )
-            replacement = self._append_balance_ledger(
-                customer,
-                amount_delta=normalized_amount * Decimal("-1"),
-                ref_type="DEBT_PAYMENT",
-                ref_id=original_ledger.ref_id,
-                event_type="DEBT_PAYMENT",
-                note=note,
-                transaction_datetime=effective_payment_datetime,
-                source_ref_type=original_ledger.source_ref_type,
-                source_ref_id=original_ledger.source_ref_id,
-                display_order=original_ledger.display_order,
-            )
-            session.flush()
-            self._recompute_customer_balance(customer.id, reason=f"update_debt_payment:{original_ledger.ref_id}")
+            reference_ledgers = list(self._repository.list_ledgers_by_ref(customer.id, "DEBT_PAYMENT", selected.ref_id))
+            kept, leftovers = reference_ledgers[0], reference_ledgers[1:]
             LOGGER.info(
-                "Debt payment updated | customer_id=%s | ref_id=%s | original_ledger_id=%s | replacement_ledger_id=%s | new_amount=%s | transaction_datetime=%s",
+                "Updating debt payment | customer_id=%s | ref_id=%s | kept_ledger_id=%s | removed_ledger_ids=%s | "
+                "old_net=%s | old_datetime=%s | old_note=%r | new_amount=%s | new_datetime=%s | new_note=%r",
                 customer.id,
-                original_ledger.ref_id,
-                original_ledger.id,
-                replacement.id,
+                selected.ref_id,
+                kept.id,
+                [ledger.id for ledger in leftovers],
+                sum((ledger.amount_delta for ledger in reference_ledgers), start=Decimal("0")),
+                selected.effective_transaction_datetime,
+                selected.note,
                 normalized_amount,
                 effective_payment_datetime,
+                note,
             )
-            return replacement
+            # Same rule as the single-row migration: keep the first link any row carries.
+            linked = next((ledger for ledger in reference_ledgers if ledger.source_ref_type is not None), None)
+            for ledger in leftovers:
+                session.delete(ledger)
+            kept.source_ref_type = None if linked is None else linked.source_ref_type
+            kept.source_ref_id = None if linked is None else linked.source_ref_id
+            kept.event_type = "DEBT_PAYMENT"
+            kept.amount_delta = normalized_amount * Decimal("-1")
+            kept.transaction_datetime = effective_payment_datetime
+            kept.note = note
+            kept.display_order = selected.display_order
+            session.flush()
+            self._recompute_customer_balance(customer.id, reason=f"update_debt_payment:{selected.ref_id}")
+            return kept
 
     def increase_sales(self, customer_id: int, amount: Decimal | int | str) -> Customer:
         session = self._repository.session

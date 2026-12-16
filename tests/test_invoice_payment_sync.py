@@ -128,10 +128,8 @@ class InvoicePaymentSyncTestCase(unittest.TestCase):
         self.assertEqual(self._paid_amount(), Decimal("32625000"))
         self.assertEqual(self._balance(), Decimal("10875000"))
         with self.Session() as session:
-            rollback_rows = session.scalars(
-                select(CustomerBalanceLedger.id).where(CustomerBalanceLedger.event_type == "DEBT_PAYMENT_EDIT_ROLLBACK")
-            ).all()
-        self.assertEqual(rollback_rows, [])
+            payment_amount = session.get(CustomerBalanceLedger, payment_id).amount_delta
+        self.assertEqual(payment_amount, Decimal("-32625000"))
 
     def _create_invoice(self, items: list[dict[str, object]], *, paid_amount: str) -> int:
         service = self._sales_service()
@@ -206,21 +204,45 @@ class StartupMigrationRegressionTestCase(unittest.TestCase):
             )
             sales._repository.session.commit()
             sales._repository.session.close()
-            # Pre-upgrade style edit: ledger changes, invoice.paid_amount stays stale.
+            # Pre-upgrade style edit (app <= 0.8.9): rollback + replacement rows under the
+            # payment's ref, invoice.paid_amount left stale.
+            payment_id = _invoice_payment_ledger_id(session_factory, paid.id)
+            with core.db.ENGINE.begin() as connection:
+                for event_type, amount in (("DEBT_PAYMENT_EDIT_ROLLBACK", "32625000"), ("DEBT_PAYMENT", "-40000000")):
+                    connection.execute(
+                        text(
+                            "INSERT INTO customer_balance_ledgers (customer_id, event_type, ref_type, ref_id, "
+                            "source_ref_type, source_ref_id, display_order, amount_delta, balance_after, transaction_datetime) "
+                            "SELECT customer_id, :event_type, ref_type, ref_id, source_ref_type, source_ref_id, display_order, "
+                            ":amount, 0, transaction_datetime FROM customer_balance_ledgers WHERE id = :payment_id"
+                        ),
+                        {"event_type": event_type, "amount": amount, "payment_id": payment_id},
+                    )
             customer_service = CustomerService(CustomerRepository(session_factory))
-            customer_service.update_debt_payment(_invoice_payment_ledger_id(session_factory, paid.id), Decimal("40000000"))
+            with customer_service._repository.session.begin():
+                customer_service._recompute_customer_balance(customer_id, reason="test")
             customer_service._repository.session.close()
-            # Simulate a database coming from a version without the run-once marker.
+            # Simulate a database coming from a version without the run-once markers.
             with core.db.ENGINE.begin() as connection:
                 connection.execute(text("DELETE FROM app_migrations"))
-            before = self._ledger_snapshot(session_factory, customer_id)
-            self.assertEqual(before[0], Decimal("3500000"))
+            balance_before, rows_before = self._ledger_snapshot(session_factory, customer_id)
+            self.assertEqual(balance_before, Decimal("3500000"))
+            self.assertEqual(len(rows_before), 6)  # 2 invoices x (charge + payment) + 2 legacy edit rows
 
-            for start in range(2):
+            snapshots = []
+            for _ in range(2):
                 core.db.reset_engine_cache()
                 core.db.init_db()
-                with self.subTest(start=start + 1):
-                    self.assertEqual(self._ledger_snapshot(core.db.SessionFactory, customer_id), before)
+                snapshots.append(self._ledger_snapshot(core.db.SessionFactory, customer_id))
+            # First start: the invoice migration keeps the edited payment, the single-row
+            # migration folds it into its first row. Second start changes nothing.
+            balance_after, rows_after = snapshots[0]
+            self.assertEqual(balance_after, balance_before)
+            self.assertEqual(
+                [row for row in rows_after if row[0] == payment_id or row[0] > payment_id],
+                [(payment_id, "DEBT_PAYMENT", Decimal("-40000000"))],
+            )
+            self.assertEqual(snapshots[1], snapshots[0])
 
             with core.db.SessionFactory() as session:
                 self.assertEqual(session.get(Invoice, paid.id).paid_amount, Decimal("40000000"))

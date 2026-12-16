@@ -6,7 +6,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from core.config import get_settings
-from core.migrations import repair_debt_payment_datetimes_once, run_customer_invoice_payment_migration_once
+from core.migrations import collapse_debt_payments_to_single_row_once, run_customer_invoice_payment_migration_once
 from core.utils import ensure_directories
 
 
@@ -210,7 +210,7 @@ def init_db() -> None:
         db_path=settings.db_path,
         backup_dir=settings.backup_dir,
     )
-    repair_debt_payment_datetimes_once(
+    collapse_debt_payments_to_single_row_once(
         ENGINE,
         db_path=settings.db_path,
         backup_dir=settings.backup_dir,

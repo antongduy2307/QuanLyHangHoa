@@ -48,7 +48,12 @@ class Customer(Base):
 
 
 class CustomerBalanceLedger(Base):
-    """Append-only balance history row written by service code."""
+    """One customer balance change, written by service code.
+
+    Each reference (invoice, return, debt payment, adjustment) is one row; editing a debt
+    payment changes its row in place. balance_after is the running balance in the order
+    (transaction_datetime, display_order, id) and is recomputed after every change.
+    """
 
     __tablename__ = "customer_balance_ledgers"
     __table_args__ = (

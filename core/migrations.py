@@ -17,9 +17,9 @@ MIGRATION_INVOICE_PAYMENT_V1 = "migrate_customer_invoice_payments_to_debt_paymen
 # Marker name for the run-once wrapper. Bumped from v1 because v1 ran on every startup and
 # rewrote invoice charges/payments; v2 runs the corrected normalizer exactly once per database.
 MIGRATION_INVOICE_PAYMENT_ONCE_NAME = "customer_invoice_payments_v2"
-# Edited debt payments whose original row stayed at the pre-edit date (fixed in
-# CustomerService.update_debt_payment); see repair_debt_payment_datetimes_once.
-MIGRATION_DEBT_PAYMENT_DATETIME_NAME = "debt_payment_single_datetime_v1"
+# Debt payments edited before CustomerService.update_debt_payment edited rows in place
+# hold several rows; see collapse_debt_payments_to_single_row_once.
+MIGRATION_DEBT_PAYMENT_SINGLE_ROW_NAME = "debt_payment_single_row_v1"
 MIGRATIONS_TABLE = "app_migrations"
 DEBT_PAYMENT_REF_ID_BASE = 8_100_000_000_000_000
 
@@ -217,67 +217,91 @@ def _log_result(name: str, result: CustomerInvoicePaymentMigrationResult) -> Non
 
 
 @dataclass(slots=True)
-class DebtPaymentDatetimeRepairResult:
-    split_payments_found: int = 0
-    payments_repaired: int = 0
-    rows_updated: int = 0
-    damaged_payments_skipped: list[str] = field(default_factory=list)
+class DebtPaymentSingleRowResult:
+    payments_merged: int = 0
+    rows_deleted: int = 0
+    damaged_payments_removed: list[str] = field(default_factory=list)
+    damaged_payments_reduced: list[str] = field(default_factory=list)
+    damaged_payments_to_adjustment: list[str] = field(default_factory=list)
+    invoice_paid_amounts_synced: list[str] = field(default_factory=list)
+    totals_out_of_sync_kept: list[str] = field(default_factory=list)
     customers_recomputed: int = 0
     skipped_already_applied: bool = False
     backup_path: Path | None = None
     warnings: list[str] = field(default_factory=list)
 
 
-def repair_debt_payment_datetimes_once(
+@dataclass(slots=True)
+class _PaymentCollapse:
+    customer_id: int
+    kept_id: int
+    deleted_ids: list[int]
+    updates: dict[str, object] | None  # None: delete the kept row too
+    invoice_id: int | None  # invoice the payment was linked to before folding
+
+
+class _BackupFailed(Exception):
+    """The pre-migration backup could not be written; nothing is changed, retried next start."""
+
+
+def collapse_debt_payments_to_single_row_once(
     engine: Engine,
     *,
     db_path: Path | None = None,
     backup_dir: Path | None = None,
-) -> DebtPaymentDatetimeRepairResult:
-    """Put every row of an edited debt payment back on one datetime, once per database.
+) -> DebtPaymentSingleRowResult:
+    """Make every debt payment a single ledger row and refresh running balances, once.
 
-    Editing a payment used to give the rollback and replacement rows the edited datetime
-    while the original row kept the old one. Balances are summed by datetime, so every
-    running balance between the two dates was off by the payment amount and the edited
-    payment showed no drop in debt. Only datetimes move (to the latest replacement row's,
-    the one the debt tab shows), so each customer's total debt is unchanged.
+    Payment edits used to append a rollback row and a replacement row under the same
+    reference. The debt tab shows one line per payment, so whenever those rows split
+    across dates or orderings its running balances disagreed with the ledger; the old
+    invoice payment migration also deleted some replacement rows. Each reference is
+    folded into its first row, carrying the net amount and the latest edit's datetime,
+    note and display order. A reference whose rows do not net to its latest replacement
+    lost rows and is rewritten to what the ledger actually holds: removed at net zero,
+    one payment of the net when it lowers the debt, one balance adjustment when it
+    raises it. Folding keeps every reference's net, so ledger sums do not move; a
+    customer total that already disagreed with its ledger is kept as it is and noted.
+    Running balances are then recomputed in ledger order, and invoices whose linked
+    payments were rewritten get paid_amount = linked payments again.
     """
 
-    name = MIGRATION_DEBT_PAYMENT_DATETIME_NAME
-    result = DebtPaymentDatetimeRepairResult()
+    name = MIGRATION_DEBT_PAYMENT_SINGLE_ROW_NAME
+    result = DebtPaymentSingleRowResult()
     try:
         with engine.begin() as connection:
             _ensure_migrations_table(connection)
             if _is_migration_applied(connection, name):
                 result.skipped_already_applied = True
                 return result
-            _repair_debt_payment_datetimes(connection, result, name=name, db_path=db_path, backup_dir=backup_dir)
-            note = None
-            if result.damaged_payments_skipped:
-                note = "left unchanged, rows do not net to the latest replacement: " + ", ".join(
-                    result.damaged_payments_skipped
-                )
+            _collapse_debt_payments(connection, result, name=name, db_path=db_path, backup_dir=backup_dir)
             try:
-                _mark_migration_applied(connection, name, note=note)
+                _mark_migration_applied(connection, name, note=_single_row_note(result))
             except IntegrityError as exc:
                 raise _MigrationAppliedConcurrently from exc
     except _MigrationAppliedConcurrently:
         LOGGER.warning("%s | already applied by a concurrent startup, skipped", name)
-        return DebtPaymentDatetimeRepairResult(skipped_already_applied=True)
+        return DebtPaymentSingleRowResult(skipped_already_applied=True)
+    except _BackupFailed:
+        LOGGER.warning("%s | backup failed, nothing changed; will retry on next start", name)
+        return DebtPaymentSingleRowResult(warnings=["Backup failed; debt payment single-row migration was not applied."])
     except OperationalError as exc:
         if "readonly" not in str(exc).lower():
             raise
-        result.warnings.append("Database is readonly; debt payment datetime repair was skipped.")
         LOGGER.warning("%s | readonly database, skipped", name)
-        return result
+        return DebtPaymentSingleRowResult(warnings=["Database is readonly; debt payment single-row migration was skipped."])
 
     LOGGER.info(
-        "%s | split_found=%s | repaired=%s | rows_updated=%s | damaged_skipped=%s | customers_recomputed=%s | backup=%s | warnings=%s",
+        "%s | merged=%s | rows_deleted=%s | damaged_removed=%s | damaged_reduced=%s | damaged_to_adjustment=%s | "
+        "paid_synced=%s | totals_kept=%s | customers_recomputed=%s | backup=%s | warnings=%s",
         name,
-        result.split_payments_found,
-        result.payments_repaired,
-        result.rows_updated,
-        result.damaged_payments_skipped,
+        result.payments_merged,
+        result.rows_deleted,
+        result.damaged_payments_removed,
+        result.damaged_payments_reduced,
+        result.damaged_payments_to_adjustment,
+        result.invoice_paid_amounts_synced,
+        result.totals_out_of_sync_kept,
         result.customers_recomputed,
         result.backup_path,
         len(result.warnings),
@@ -285,9 +309,25 @@ def repair_debt_payment_datetimes_once(
     return result
 
 
-def _repair_debt_payment_datetimes(
+def _single_row_note(result: DebtPaymentSingleRowResult) -> str | None:
+    parts = (
+        [f"{label} removed (net 0)" for label in result.damaged_payments_removed]
+        + [f"{label} kept as one payment of its net" for label in result.damaged_payments_reduced]
+        + [f"{label} turned into a balance adjustment" for label in result.damaged_payments_to_adjustment]
+    )
+    sections = []
+    if parts:
+        sections.append("rows did not net to the latest replacement: " + "; ".join(parts))
+    if result.invoice_paid_amounts_synced:
+        sections.append("invoice paid_amount synced to linked payments: " + "; ".join(result.invoice_paid_amounts_synced))
+    if result.totals_out_of_sync_kept:
+        sections.append("customer total kept, differs from ledger: " + "; ".join(result.totals_out_of_sync_kept))
+    return " | ".join(sections) or None
+
+
+def _collapse_debt_payments(
     connection: object,
-    result: DebtPaymentDatetimeRepairResult,
+    result: DebtPaymentSingleRowResult,
     *,
     name: str,
     db_path: Path | None,
@@ -296,12 +336,13 @@ def _repair_debt_payment_datetimes(
     rows = (
         connection.execute(
             text(
-                "SELECT l.id, l.customer_id, l.ref_id, l.event_type, l.amount_delta, l.transaction_datetime, l.created_at "
+                "SELECT l.id, l.customer_id, l.ref_id, l.event_type, l.amount_delta, l.transaction_datetime, "
+                "l.created_at, l.note, l.display_order, l.source_ref_type, l.source_ref_id "
                 "FROM customer_balance_ledgers AS l "
                 "JOIN ("
                 "  SELECT customer_id, ref_id FROM customer_balance_ledgers "
                 "  WHERE ref_type = 'DEBT_PAYMENT' GROUP BY customer_id, ref_id HAVING COUNT(*) > 1"
-                ") AS edited ON edited.customer_id = l.customer_id AND edited.ref_id = l.ref_id "
+                ") AS split ON split.customer_id = l.customer_id AND split.ref_id = l.ref_id "
                 "WHERE l.ref_type = 'DEBT_PAYMENT' "
                 "ORDER BY l.customer_id ASC, l.ref_id ASC, l.id ASC"
             )
@@ -313,74 +354,205 @@ def _repair_debt_payment_datetimes(
     for row in rows:
         groups.setdefault((int(row["customer_id"]), int(row["ref_id"])), []).append(row)
 
-    # (row ids to update, stored datetime value to write, customer id)
-    repairs: list[tuple[list[int], object, int]] = []
-    for (customer_id, ref_id), group in groups.items():
-        # init_db already fills a NULL transaction_datetime from created_at; the fallback is defensive.
-        stored = [row["transaction_datetime"] if row["transaction_datetime"] is not None else row["created_at"] for row in group]
-        try:
-            if any(value is None for value in stored):
-                raise ValueError("ledger row without datetime")
-            parsed = [_to_datetime(value) for value in stored]
-        except ValueError as exc:
-            # Never block app startup over one unreadable row.
-            message = f"customer {customer_id} ref {ref_id}: {exc}, skipped"
-            result.warnings.append(message)
-            LOGGER.warning("%s | %s", name, message)
-            continue
-        if len(set(parsed)) == 1:
-            continue
-        result.split_payments_found += 1
-        replacements = [index for index, row in enumerate(group) if str(row["event_type"]) == "DEBT_PAYMENT"]
-        net = sum((_to_decimal(row["amount_delta"]) for row in group), start=Decimal("0"))
-        # A healthy edited payment nets to its latest replacement row. Otherwise rows were lost
-        # (see _edited_payment_lost_replacement); moving them would only hide that.
-        if not replacements or net != _to_decimal(group[replacements[-1]]["amount_delta"]):
-            label = f"customer {customer_id} ref {ref_id}"
-            result.damaged_payments_skipped.append(label)
-            message = f"{label}: rows do not net to the latest replacement, left unchanged (manual repair needed)"
-            result.warnings.append(message)
-            LOGGER.warning("%s | %s", name, message)
-            continue
-        target_value = stored[replacements[-1]]
-        # Compare stored values, not parsed ones: a NULL transaction_datetime (shown through
-        # created_at) sorts first in SQL, so it must be written too.
-        row_ids = [int(row["id"]) for row in group if row["transaction_datetime"] != target_value]
-        repairs.append((row_ids, target_value, customer_id))
-
-    if not repairs:
-        LOGGER.info("%s | no edited payment spans more than one datetime", name)
+    collapses = [
+        collapse
+        for (customer_id, ref_id), group in groups.items()
+        if (collapse := _plan_payment_collapse(connection, result, customer_id, ref_id, group, name=name)) is not None
+    ]
+    stale_customers = _customers_with_stale_running_balances(connection)
+    if not collapses and not stale_customers:
+        LOGGER.info("%s | every debt payment is already one row and every running balance is current", name)
         return
 
     result.backup_path = _create_database_backup(db_path, backup_dir, result, name=name)
-    affected_customers: set[int] = set()
-    for row_ids, target_value, customer_id in repairs:
-        for ledger_id in row_ids:
-            connection.execute(
-                text("UPDATE customer_balance_ledgers SET transaction_datetime = :value WHERE id = :ledger_id"),
-                {"value": _to_sql_value(target_value), "ledger_id": ledger_id},
-            )
-        result.rows_updated += len(row_ids)
-        result.payments_repaired += 1
-        affected_customers.add(customer_id)
+    if result.backup_path is None and db_path is not None and backup_dir is not None:
+        raise _BackupFailed()
 
-    for customer_id in sorted(affected_customers):
-        before = connection.execute(
-            text("SELECT current_balance FROM customers WHERE id = :customer_id"),
-            {"customer_id": customer_id},
-        ).scalar_one_or_none()
+    for collapse in collapses:
+        ids_to_delete = list(collapse.deleted_ids)
+        if collapse.updates is None:
+            ids_to_delete.append(collapse.kept_id)
+        else:
+            _update_ledger(connection, collapse.kept_id, collapse.updates)
+        _delete_ledgers(connection, ids_to_delete)
+        result.rows_deleted += len(ids_to_delete)
+
+    customers = {collapse.customer_id for collapse in collapses} | stale_customers
+    for customer_id in sorted(customers):
+        before = _customer_current_balance(connection, customer_id)
         _recompute_customer_balance(connection, customer_id)
-        after = connection.execute(
-            text("SELECT current_balance FROM customers WHERE id = :customer_id"),
-            {"customer_id": customer_id},
-        ).scalar_one_or_none()
-        if before is not None and _to_decimal(before) != _to_decimal(after):
-            # Moving datetimes cannot change a sum; a difference means current_balance had
-            # already drifted from the ledger, which the app's own recompute would also correct.
-            message = f"customer {customer_id}: current_balance {before} -> {after} (was out of sync with ledger)"
+        after = _customer_current_balance(connection, customer_id)
+        if before is not None and before != after:
+            # Folding keeps every net, so the total only moves when it already disagreed
+            # with the ledger. Changing a shop's debt figure is not this migration's call.
+            connection.execute(
+                text("UPDATE customers SET current_balance = :balance WHERE id = :customer_id"),
+                {"balance": _to_sql_value(before), "customer_id": customer_id},
+            )
+            message = f"customer {customer_id}: total {before}, ledger sums to {after}"
+            result.totals_out_of_sync_kept.append(message)
             result.warnings.append(message)
-            LOGGER.warning("%s | %s", name, message)
+            LOGGER.warning("%s | %s (total left unchanged)", name, message)
         result.customers_recomputed += 1
+
+    for invoice_id in sorted({collapse.invoice_id for collapse in collapses if collapse.invoice_id is not None}):
+        _sync_invoice_paid_amount(connection, result, invoice_id, name=name)
+
+
+def _plan_payment_collapse(
+    connection: object,
+    result: DebtPaymentSingleRowResult,
+    customer_id: int,
+    ref_id: int,
+    group: list[RowMapping],
+    *,
+    name: str,
+) -> _PaymentCollapse | None:
+    stored = [row["transaction_datetime"] if row["transaction_datetime"] is not None else row["created_at"] for row in group]
+    try:
+        if any(value is None for value in stored):
+            raise ValueError("ledger row without datetime")
+        for value in stored:
+            _to_datetime(value)
+    except ValueError as exc:
+        # Never block app startup over one unreadable row; the service folds it on next edit.
+        message = f"customer {customer_id} ref {ref_id}: {exc}, left unchanged"
+        result.warnings.append(message)
+        LOGGER.warning("%s | %s", name, message)
+        return None
+
+    kept = group[0]
+    deleted_ids = [int(row["id"]) for row in group[1:]]
+    net = sum((_to_decimal(row["amount_delta"]) for row in group), start=Decimal("0"))
+    replacements = [index for index, row in enumerate(group) if str(row["event_type"]) == "DEBT_PAYMENT"]
+    # Datetime, note and order follow the latest edit; without any replacement row left,
+    # the original row is the only one that describes the payment.
+    latest_index = replacements[-1] if replacements else 0
+    latest = group[latest_index]
+    # Same rule as CustomerService.update_debt_payment: the first row carrying a link.
+    linked = next((row for row in group if row["source_ref_type"] is not None), None)
+    sources = {(row["source_ref_type"], row["source_ref_id"]) for row in group if row["source_ref_type"] is not None}
+    if len(sources) > 1:
+        message = f"customer {customer_id} ref {ref_id}: rows linked to different sources {sorted(map(str, sources))}, kept the first"
+        result.warnings.append(message)
+        LOGGER.warning("%s | %s", name, message)
+    invoice_id = (
+        int(linked["source_ref_id"])
+        if linked is not None and str(linked["source_ref_type"]).upper() == "INVOICE" and linked["source_ref_id"] is not None
+        else None
+    )
+    payment_updates: dict[str, object] = {
+        "event_type": "DEBT_PAYMENT",
+        "amount_delta": net,
+        "transaction_datetime": stored[latest_index],
+        "note": latest["note"],
+        "display_order": latest["display_order"] or 30,
+        "source_ref_type": None if linked is None else linked["source_ref_type"],
+        "source_ref_id": None if linked is None else linked["source_ref_id"],
+    }
+
+    if replacements and net == _to_decimal(latest["amount_delta"]):
+        result.payments_merged += 1
+        return _PaymentCollapse(customer_id, int(kept["id"]), deleted_ids, payment_updates, invoice_id)
+
+    label = f"customer {customer_id} ref {ref_id}"
+    invoice_code = _invoice_code(connection, invoice_id)
+    if invoice_code:
+        label = f"{label} (invoice {invoice_code})"
+    message = f"{label}: rows net {net}, not the latest replacement; rewritten to the ledger's net"
+    result.warnings.append(message)
+    LOGGER.warning("%s | %s", name, message)
+    if net == 0:
+        result.damaged_payments_removed.append(label)
+        return _PaymentCollapse(customer_id, int(kept["id"]), deleted_ids, None, invoice_id)
+    if net < 0:
+        result.damaged_payments_reduced.append(label)
+        return _PaymentCollapse(customer_id, int(kept["id"]), deleted_ids, payment_updates, invoice_id)
+    result.damaged_payments_to_adjustment.append(label)
+    # Unlinked from the invoice on purpose: an invoice edit removes and recreates its
+    # linked payments, which would silently drop this amount from the balance.
+    return _PaymentCollapse(
+        customer_id,
+        int(kept["id"]),
+        deleted_ids,
+        {
+            "event_type": "BALANCE_ADJUSTMENT",
+            "ref_type": "BALANCE_ADJUSTMENT",
+            "amount_delta": net,
+            "transaction_datetime": stored[latest_index],
+            "note": f"Điều chỉnh thay khoản trả nợ bị lỗi (ref {ref_id})",
+            "display_order": 0,
+            "source_ref_type": None,
+            "source_ref_id": None,
+        },
+        invoice_id,
+    )
+
+
+def _invoice_code(connection: object, invoice_id: int | None) -> str | None:
+    if invoice_id is None:
+        return None
+    return connection.execute(
+        text("SELECT invoice_code FROM invoices WHERE id = :invoice_id"),
+        {"invoice_id": invoice_id},
+    ).scalar_one_or_none()
+
+
+def _sync_invoice_paid_amount(connection: object, result: DebtPaymentSingleRowResult, invoice_id: int, *, name: str) -> None:
+    """paid_amount = what the invoice's linked payments take off the debt (never negative)."""
+    invoice = (
+        connection.execute(
+            text("SELECT invoice_code, customer_id, COALESCE(paid_amount, 0) AS paid_amount FROM invoices WHERE id = :invoice_id"),
+            {"invoice_id": invoice_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if invoice is None or invoice["customer_id"] is None:
+        return
+    linked_net = connection.execute(
+        text(
+            "SELECT COALESCE(SUM(amount_delta), 0) FROM customer_balance_ledgers "
+            "WHERE customer_id = :customer_id AND ref_type = 'DEBT_PAYMENT' "
+            "AND UPPER(source_ref_type) = 'INVOICE' AND source_ref_id = :invoice_id"
+        ),
+        {"customer_id": int(invoice["customer_id"]), "invoice_id": invoice_id},
+    ).scalar_one()
+    paid = max(-_to_decimal(linked_net), Decimal("0"))
+    if paid == _to_decimal(invoice["paid_amount"]):
+        return
+    connection.execute(
+        text("UPDATE invoices SET paid_amount = :paid WHERE id = :invoice_id"),
+        {"paid": _to_sql_value(paid), "invoice_id": invoice_id},
+    )
+    message = f"invoice {invoice['invoice_code']}: {invoice['paid_amount']} -> {paid}"
+    result.invoice_paid_amounts_synced.append(message)
+    LOGGER.warning("%s | paid_amount synced | %s", name, message)
+
+
+def _customers_with_stale_running_balances(connection: object) -> set[int]:
+    """Customers whose stored running balances differ from the ledger summed in order."""
+    stale: set[int] = set()
+    running: dict[int, Decimal] = {}
+    for row in connection.execute(
+        text(
+            "SELECT customer_id, amount_delta, balance_after FROM customer_balance_ledgers "
+            "ORDER BY customer_id ASC, transaction_datetime ASC, display_order ASC, id ASC"
+        )
+    ).mappings():
+        customer_id = int(row["customer_id"])
+        running[customer_id] = running.get(customer_id, Decimal("0")) + _to_decimal(row["amount_delta"])
+        if row["balance_after"] is None or _to_decimal(row["balance_after"]) != running[customer_id]:
+            stale.add(customer_id)
+    return stale
+
+
+def _customer_current_balance(connection: object, customer_id: int) -> Decimal | None:
+    value = connection.execute(
+        text("SELECT current_balance FROM customers WHERE id = :customer_id"),
+        {"customer_id": customer_id},
+    ).scalar_one_or_none()
+    return None if value is None else _to_decimal(value)
 
 
 class _MigrationAppliedConcurrently(Exception):
@@ -447,7 +619,7 @@ def _list_customer_paid_invoices(connection: object) -> list[RowMapping]:
 def _create_database_backup(
     db_path: Path | None,
     backup_dir: Path | None,
-    result: CustomerInvoicePaymentMigrationResult | DebtPaymentDatetimeRepairResult,
+    result: CustomerInvoicePaymentMigrationResult | DebtPaymentSingleRowResult,
     *,
     name: str,
 ) -> Path | None:
@@ -553,9 +725,10 @@ def _migrate_invoice(
 
     payment_rows = _list_invoice_payment_rows(connection, customer_id, invoice_id)
     if any(str(row["event_type"]) != "DEBT_PAYMENT" for row in payment_rows):
-        # The user edited this payment (CustomerService.update_debt_payment appends a
-        # DEBT_PAYMENT_EDIT_ROLLBACK row plus a replacement DEBT_PAYMENT under the same ref).
-        # Those rows are intentional history, not duplicates: never rewrite the ledger here.
+        # The user edited this payment (app versions before debt_payment_single_row_v1
+        # appended a DEBT_PAYMENT_EDIT_ROLLBACK row plus a replacement DEBT_PAYMENT under the
+        # same ref). Those rows are intentional history, not duplicates: never rewrite the
+        # ledger here; collapse_debt_payments_to_single_row_once folds them afterwards.
         result.edited_payment_invoices_skipped += 1
         if _edited_payment_lost_replacement(payment_rows):
             # Left by the old every-startup migration, which deleted replacement rows. The
